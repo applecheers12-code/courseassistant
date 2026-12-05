@@ -95,22 +95,22 @@ import {
 
 const OFFSCREEN_PATH = 'offscreen.html';
 const RATE_LIMIT_BANNER_TEXT =
-  'Gemini Free Tier limit reached — switched automatically to $0 Google Drive OCR + Direct Image Save.';
+  'Gemini Free Tier limit reached — switched automatically to Google Drive OCR + Direct Image Save.';
 
 function getFallbackBannerMessage(reasonCode) {
   const code = String(reasonCode || '');
   if (/^HTTP_5\d\d$/.test(code)) {
     const status = code.replace('HTTP_', '');
-    return `Gemini temporarily overloaded (${status}) — switched automatically to $0 Google Drive OCR + Direct Image Save.`;
+    return `Gemini temporarily overloaded (${status}) — switched automatically to Google Drive OCR + Direct Image Save.`;
   }
   if (code === 'TIMEOUT') {
-    return 'Gemini timed out after 90s — switched automatically to $0 fallback and preserved your recording/image.';
+    return 'Gemini timed out after 90s — switched automatically to fallback and preserved your recording/image.';
   }
   if (code === 'NO_API_KEY') {
-    return 'No Gemini API key configured — using $0 Google Drive OCR / Direct Save.';
+    return 'No Gemini API key configured — using Google Drive OCR / Direct Save.';
   }
   if (code === 'FORCE_DRIVE_OCR') {
-    return 'Force $0 Drive OCR Mode is active — skipped Gemini API call.';
+    return 'Force Drive OCR Mode is active — skipped Gemini API call.';
   }
   return RATE_LIMIT_BANNER_TEXT;
 }
@@ -792,7 +792,7 @@ async function handleScrapeCaptions(targetTab = null) {
 
       await appendActivityLog(
         'success',
-        `Extracted ${scraped.cueCount} cues -> ${paragraphLabel} ($0 AI cost)${syncResult.docSynced ? ' -> Google Doc' : ''}${syncResult.notebookSynced ? ' & Consolidated NotebookLM' : ''}.`,
+        `Extracted ${scraped.cueCount} cues -> ${paragraphLabel}${syncResult.docSynced ? ' -> Google Doc' : ''}${syncResult.notebookSynced ? ' & Consolidated NotebookLM' : ''}.`,
         course.name
       );
       notifyUiStateChanged();
@@ -1195,7 +1195,7 @@ async function handleStartMeetingCc({ targetTabId = null, meetingTitle = '' } = 
 
     await appendActivityLog(
       'info',
-      `Watching live captions ($0 cost) on ${meetingCtx.platformLabel} for "${meetingCtx.meetingTitle}" (${initialLines} initial lines detected). Ensure CC is enabled in the player/meeting UI.`,
+      `Watching live captions on ${meetingCtx.platformLabel} for "${meetingCtx.meetingTitle}" (${initialLines} initial lines detected). Ensure CC is enabled in the player/meeting UI.`,
       course.name
     );
     notifyUiStateChanged();
@@ -1290,7 +1290,7 @@ async function handleStopMeetingCc() {
 
     await appendActivityLog(
       'success',
-      `Saved ${collected.entryCount} live caption lines ($0 AI cost) from ${meetingCtx.platformLabel} (${meetingCtx.meetingTitle})${syncResult.docSynced ? ' -> Google Doc' : ''}${syncResult.notebookSynced ? ' & Consolidated NotebookLM' : ''}.`,
+      `Saved ${collected.entryCount} live caption lines from ${meetingCtx.platformLabel} (${meetingCtx.meetingTitle})${syncResult.docSynced ? ' -> Google Doc' : ''}${syncResult.notebookSynced ? ' & Consolidated NotebookLM' : ''}.`,
       course.name
     );
     notifyUiStateChanged();
@@ -1445,10 +1445,10 @@ async function handleStartScreenRecording({
     ]
       .filter(Boolean)
       .join(' ');
-    const tokenNote = generateAiSummary ? 'with optional audio-only AI summary' : '$0 AI tokens';
+    const modeNote = generateAiSummary ? 'with optional audio-only AI summary' : 'local recording only';
     await appendActivityLog(
       'info',
-      `Started local ${modeLabel} (${audioDetails}, ${tokenNote}) — safe to close Side Panel while recording.`,
+      `Started local ${modeLabel} (${audioDetails}, ${modeNote}) — safe to close Side Panel while recording.`,
       course.name
     );
 
@@ -1609,11 +1609,10 @@ async function handleStopScreenRecording() {
     });
 
     const modeLabel = session.captureMode === 'audio-only' ? 'Local Meeting Audio' : 'Local Screen Recording';
-    let sectionTitle = `${modeLabel} ($0 Tokens) — Part #${nextPart}`;
+    let sectionTitle = `${modeLabel} — Part #${nextPart}`;
     let markdownBody = [
       `- **Saved Locally:** \`Downloads/${relativePath}\` (${sizeMb} MB, ${durationStr})`,
-      `- **Audio Tracks:** ${audioTrackDesc}`,
-      `- **AI Token Usage:** 0 tokens (local hardware recording only)`
+      `- **Audio Tracks:** ${audioTrackDesc}`
     ].join('\n');
 
     if (session.generateAiSummary && stopResp.aiAudioBase64) {
@@ -1658,7 +1657,7 @@ async function handleStopScreenRecording() {
 
     await appendActivityLog(
       'success',
-      `Saved ${modeLabel} (${sizeMb} MB, ${durationStr}) locally to Downloads/${relativePath}${session.generateAiSummary ? ' + AI Summary' : ' ($0 AI cost)'}.`,
+      `Saved ${modeLabel} (${sizeMb} MB, ${durationStr}) locally to Downloads/${relativePath}${session.generateAiSummary ? ' + AI Summary' : ''}.`,
       course.name
     );
     notifyUiStateChanged();
@@ -1841,7 +1840,7 @@ async function handleStartLiveTranslate({
 
     await appendActivityLog(
       'info',
-      `Started Live Translate (EN -> 繁體中文, ${engine === 'gemini-batch' ? 'Gemini batch fallback' : '$0 on-device'}) for "${meetingCtx.meetingTitle}".`,
+      `Started Live Translate (EN -> 繁體中文, ${engine === 'gemini-batch' ? 'Gemini batch fallback' : 'on-device'}) for "${meetingCtx.meetingTitle}".`,
       course.name
     );
     notifyUiStateChanged();
@@ -2107,11 +2106,11 @@ async function handleCaptureScreen(targetTab = null) {
         });
         ocrText =
           `Local Mode: Saved raw screenshot to Downloads/${localRelativePath}. ` +
-          `Sign in with Google to run $0 Drive Built-in OCR automatically.`;
+          `Sign in with Google to run Drive Built-in OCR automatically.`;
       }
 
       const fallbackMarkdown = [
-        `### $0 Google Drive OCR Capture (${err.code})`,
+        `### Google Drive OCR Capture (${err.code})`,
         `- Source Page: ${pageTitle} (${tab.url || ''})`,
         driveFile?.webViewLink
           ? `- Saved Raw PNG in Drive: [${pngFilename}](${driveFile.webViewLink})`
@@ -2130,7 +2129,7 @@ async function handleCaptureScreen(targetTab = null) {
 
       const syncResult = await appendAndSyncCourseMarkdown(
         course,
-        `Screen Capture #${nextCaptureNum} ($0 Drive OCR Fallback)`,
+        `Screen Capture #${nextCaptureNum} (Drive OCR Fallback)`,
         fallbackMarkdown,
         {
           lectureKey,

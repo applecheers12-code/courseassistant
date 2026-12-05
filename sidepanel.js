@@ -52,11 +52,6 @@ const els = {
   meetingAudioFeedback: document.getElementById('meeting-audio-feedback'),
   meetingStartAudioBtn: document.getElementById('meeting-start-audio-btn'),
   meetingStopAudioBtn: document.getElementById('meeting-stop-audio-btn'),
-  meetingCcStatusBox: document.getElementById('meeting-cc-status-box'),
-  meetingCcTimerText: document.getElementById('meeting-cc-timer-text'),
-  meetingCcFeedback: document.getElementById('meeting-cc-feedback'),
-  meetingStartCcBtn: document.getElementById('meeting-start-cc-btn'),
-  meetingStopCcBtn: document.getElementById('meeting-stop-cc-btn'),
 
   screenCaptureMode: document.getElementById('screen-capture-mode'),
   screenIncludeMicToggle: document.getElementById('screen-include-mic-toggle'),
@@ -127,14 +122,37 @@ const els = {
 
 let latestState = null;
 let recordingTimerInterval = null;
-let meetingCcTimerInterval = null;
 let screenRecTimerInterval = null;
 let didAutoSwitchTab = false;
 let selectTabFn = null;
 let onDeviceTranslator = null;
+let onDeviceTranslatorPromise = null;
 let geminiBatchInterval = null;
 let translatorFallbackMode = null; // 'on-device' | 'gemini-batch' | null
 const queuedTranslationIds = new Set();
+
+/**
+ * Reuse one on-device Chrome Translator per panel lifetime so concurrent renders
+ * never exceed Chrome's translation service count limit.
+ */
+async function acquireOnDeviceTranslator({ onProgress, allowDownload = false } = {}) {
+  if (onDeviceTranslator) return onDeviceTranslator;
+  if (onDeviceTranslatorPromise) return onDeviceTranslatorPromise;
+
+  onDeviceTranslatorPromise = (async () => {
+    const avail = await checkOnDeviceTranslatorAvailability();
+    const canCreate = allowDownload
+      ? (avail === 'available' || avail === 'downloadable' || avail === 'downloading')
+      : avail === 'available';
+    if (!canCreate) return null;
+    onDeviceTranslator = await createOnDeviceTranslator({ onProgress });
+    return onDeviceTranslator;
+  })().finally(() => {
+    onDeviceTranslatorPromise = null;
+  });
+
+  return onDeviceTranslatorPromise;
+}
 
 async function withProcessing(button, asyncFn, { label = 'Processing...' } = {}) {
   if (!button) return asyncFn();
@@ -155,14 +173,9 @@ async function withProcessing(button, asyncFn, { label = 'Processing...' } = {})
 }
 
 async function runOnDeviceTranslateText(text) {
-  if (!onDeviceTranslator) {
-    const avail = await checkOnDeviceTranslatorAvailability();
-    if (avail === 'available') {
-      onDeviceTranslator = await createOnDeviceTranslator();
-    }
-  }
-  if (!onDeviceTranslator) return null;
-  const out = await onDeviceTranslator.translate(text);
+  const translator = await acquireOnDeviceTranslator({ allowDownload: false });
+  if (!translator) return null;
+  const out = await translator.translate(text);
   return String(out || '').trim();
 }
 
@@ -172,19 +185,17 @@ async function drainUntranslatedBacklog(buffer, { forceGeminiIfNoTranslator = fa
   const pending = (buffer || []).filter((item) => item?.id && item?.en && !item.zhHant);
   if (pending.length === 0) return;
 
-  if (!onDeviceTranslator) {
-    const avail = await checkOnDeviceTranslatorAvailability();
-    if (avail === 'available') {
-      try {
-        onDeviceTranslator = await createOnDeviceTranslator();
-        translatorFallbackMode = 'on-device';
-      } catch {
-        // leave null; handled below
-      }
+  let translator = onDeviceTranslator;
+  if (!translator) {
+    try {
+      translator = await acquireOnDeviceTranslator({ allowDownload: false });
+      if (translator) translatorFallbackMode = 'on-device';
+    } catch {
+      translator = null;
     }
   }
 
-  if (onDeviceTranslator) {
+  if (translator) {
     for (const item of pending) {
       if (queuedTranslationIds.has(item.id)) continue;
       queuedTranslationIds.add(item.id);
@@ -221,13 +232,12 @@ function renderLiveTranslateUi(state) {
   const isRunning = session.state === 'running';
   const isStopping = session.state === 'stopping';
 
-  // Engine badge
+  // Engine badge (shown only on Gemini batch fallback; on-device requires no badge)
   if (session.engine === 'gemini-batch' || translatorFallbackMode === 'gemini-batch') {
     els.translateEngineBadge.textContent = 'Gemini Batch (15s)';
     els.translateEngineBadge.className = 'badge badge-accent';
   } else {
-    els.translateEngineBadge.textContent = '$0 On-Device';
-    els.translateEngineBadge.className = 'badge badge-success';
+    els.translateEngineBadge.className = 'badge badge-accent hidden';
   }
 
   els.translateStatusBar.classList.toggle('hidden', !isRunning);
@@ -355,19 +365,6 @@ function updateRecordingTimerDisplay() {
   }
 }
 
-function updateMeetingCcTimerDisplay() {
-  if (!latestState?.meetingCcSession || latestState.meetingCcSession.state !== 'watching') {
-    if (meetingCcTimerInterval) {
-      clearInterval(meetingCcTimerInterval);
-      meetingCcTimerInterval = null;
-    }
-    return;
-  }
-  const elapsed = formatDuration(latestState.meetingCcSession.startedAt);
-  const label = latestState.meetingCcSession.platform?.label || 'Meeting';
-  els.meetingCcTimerText.textContent = `Watching ${label} Live CC ($0) — ${elapsed}`;
-}
-
 function updateScreenRecTimerDisplay() {
   const s = latestState?.screenRecordingSession;
   if (!s || s.state !== 'recording') {
@@ -379,8 +376,8 @@ function updateScreenRecTimerDisplay() {
   }
   const elapsed = formatDuration(s.startedAt);
   const modeTag = s.captureMode === 'audio-only' ? 'System Audio' : 'Screen Video';
-  const costTag = s.generateAiSummary ? 'AI Summary' : '$0';
-  els.screenRecTimerText.textContent = `Recording ${modeTag} (${costTag}) — ${elapsed}`;
+  const suffix = s.generateAiSummary ? ' (AI Summary)' : '';
+  els.screenRecTimerText.textContent = `Recording ${modeTag}${suffix} — ${elapsed}`;
 }
 
 function setStatusBadge(el, statusText) {
@@ -478,7 +475,7 @@ function renderState(state) {
   if (banners.rateLimitFallback?.visible) {
     els.bannerRateLimitMsg.textContent =
       banners.rateLimitFallback.message ||
-      'Gemini Free Tier limit reached — switched automatically to $0 Google Drive OCR + Direct Image Save.';
+      'Gemini Free Tier limit reached — switched automatically to Google Drive OCR + Direct Image Save.';
     els.bannerRateLimit.classList.remove('hidden');
   } else {
     els.bannerRateLimit.classList.add('hidden');
@@ -518,7 +515,7 @@ function renderState(state) {
     recordingTimerInterval = null;
   }
 
-  // Meeting platform badge & Live CC ($0 DOM watcher) state
+  // Meeting platform badge
   const detectedPlatform = state.activeTab?.meetingPlatform || null;
   if (detectedPlatform) {
     els.meetingPlatformBadge.textContent = `${detectedPlatform.label} Detected`;
@@ -530,23 +527,6 @@ function renderState(state) {
 
   if (document.activeElement !== els.meetingTitleInput && state.activeTab?.title) {
     els.meetingTitleInput.placeholder = state.activeTab.title;
-  }
-
-  const ccState = state.meetingCcSession?.state || 'idle';
-  const isWatchingCc = ccState === 'watching';
-  els.meetingCcStatusBox.classList.toggle('hidden', !isWatchingCc);
-  els.meetingStopCcBtn.classList.toggle('hidden', !isWatchingCc);
-  els.meetingStartCcBtn.classList.toggle('hidden', isWatchingCc);
-  els.meetingStartCcBtn.disabled = ccState === 'stopping';
-
-  if (isWatchingCc) {
-    updateMeetingCcTimerDisplay();
-    if (!meetingCcTimerInterval) {
-      meetingCcTimerInterval = setInterval(updateMeetingCcTimerDisplay, 1000);
-    }
-  } else if (meetingCcTimerInterval) {
-    clearInterval(meetingCcTimerInterval);
-    meetingCcTimerInterval = null;
   }
 
   // Local Screen Recording (desktopCapture + OPFS offscreen) state
@@ -575,10 +555,10 @@ function renderState(state) {
   renderLiveTranslateUi(state);
   const isLiveTranslating = state.liveTranslateSession?.state === 'running';
 
-  // If panel opens during an active meeting session (audio, Live CC, screen recording, or live translate), focus Record Meeting tab once
+  // If panel opens during an active meeting session (audio, screen recording, or live translate), focus Record Meeting tab once
   if (!didAutoSwitchTab) {
     didAutoSwitchTab = true;
-    if ((isMeetingRec || isWatchingCc || isScreenRec || isLiveTranslating) && typeof selectTabFn === 'function') {
+    if ((isMeetingRec || isScreenRec || isLiveTranslating) && typeof selectTabFn === 'function') {
       selectTabFn(els.tabMeeting, { focus: false });
     }
   }
@@ -705,7 +685,7 @@ function renderState(state) {
     ? `Google: ${profile.email}`
     : state.settings?.hasGeminiApiKey
       ? 'Gemini Free Tier Ready'
-      : 'Local / $0 OCR Mode';
+      : 'Local / OCR Mode';
   els.footerCourseSummary.textContent = activeCourse ? activeCourse.name : 'No active course';
 }
 
@@ -1099,55 +1079,6 @@ function wireEventListeners() {
     });
   });
 
-  els.meetingStartCcBtn.addEventListener('click', () => {
-    setInlineFeedback(els.meetingCcFeedback, '');
-    withProcessing(els.meetingStartCcBtn, async () => {
-      try {
-        const activeTab = await getPanelActiveTab();
-        const resp = await sendBg('START_MEETING_CC', {
-          targetTabId: activeTab?.id || null,
-          meetingTitle: els.meetingTitleInput.value.trim()
-        });
-        if (resp?.state) renderState(resp.state);
-        if (!resp?.ok) {
-          setInlineFeedback(
-            els.meetingCcFeedback,
-            resp?.error || 'Could not start Live Captions watcher.',
-            'warning'
-          );
-        }
-      } catch (err) {
-        setInlineFeedback(els.meetingCcFeedback, formatBridgeError(err), 'error');
-      }
-    });
-  });
-
-  els.meetingStopCcBtn.addEventListener('click', () => {
-    setInlineFeedback(els.meetingCcFeedback, '');
-    withProcessing(els.meetingStopCcBtn, async () => {
-      try {
-        const resp = await sendBg('STOP_MEETING_CC');
-        if (resp?.state) renderState(resp.state);
-        if (resp?.ok) {
-          els.latestNotesDetails.open = true;
-          setInlineFeedback(
-            els.meetingCcFeedback,
-            `Saved ${resp.entryCount} live caption line${resp.entryCount === 1 ? '' : 's'} ($0 cost).`,
-            'success'
-          );
-        } else {
-          setInlineFeedback(
-            els.meetingCcFeedback,
-            resp?.error || 'No live captions were captured.',
-            resp?.noCaptionsFound ? 'warning' : 'error'
-          );
-        }
-      } catch (err) {
-        setInlineFeedback(els.meetingCcFeedback, formatBridgeError(err), 'error');
-      }
-    });
-  });
-
   els.meetingStartScreenBtn.addEventListener('click', () => {
     setInlineFeedback(els.meetingScreenFeedback, '');
     withProcessing(els.meetingStartScreenBtn, async () => {
@@ -1207,7 +1138,7 @@ function wireEventListeners() {
     });
   });
 
-  // Card 4: Live Translate (EN -> zh-Hant)
+  // Card 1: Live Translate (EN -> zh-Hant)
   els.meetingStartTranslateBtn.addEventListener('click', () => {
     setInlineFeedback(els.meetingTranslateFeedback, '');
     withProcessing(els.meetingStartTranslateBtn, async () => {
@@ -1223,7 +1154,8 @@ function wireEventListeners() {
               els.translateProgressText.textContent = 'Downloading on-device EN → 繁體中文 model (0%)...';
             }
             try {
-              onDeviceTranslator = await createOnDeviceTranslator({
+              const instance = await acquireOnDeviceTranslator({
+                allowDownload: true,
                 onProgress(loaded) {
                   const pct = Math.min(100, Math.round((loaded || 0) * 100));
                   els.translateProgressWrap.classList.remove('hidden');
@@ -1232,7 +1164,7 @@ function wireEventListeners() {
                 }
               });
               els.translateProgressWrap.classList.add('hidden');
-              engine = 'on-device';
+              engine = instance ? 'on-device' : 'gemini-batch';
             } catch {
               els.translateProgressWrap.classList.add('hidden');
               onDeviceTranslator = null;
@@ -1473,6 +1405,17 @@ setupTabs();
 setupNewCourseDialog();
 setupSettingsDrawer();
 wireEventListeners();
+
+window.addEventListener('pagehide', () => {
+  try {
+    onDeviceTranslator?.destroy?.();
+  } catch {
+    // ignore cleanup errors on unload
+  }
+  onDeviceTranslator = null;
+  onDeviceTranslatorPromise = null;
+});
+
 refreshState().catch((err) => {
   console.error('Failed initializing Side Panel UI:', err);
 });

@@ -81,9 +81,9 @@
 
       <div id="banner-rate-limit" class="alert alert-accent hidden" role="alert">
         <div class="alert-body">
-          <strong>$0 Google Drive OCR Fallback Active</strong>
+          <strong>Google Drive OCR Fallback Active</strong>
           <p id="banner-rate-limit-msg">
-            Gemini Free Tier limit reached — switched automatically to $0 Google Drive OCR + Direct Image Save.
+            Gemini Free Tier limit reached — switched automatically to Google Drive OCR + Direct Image Save.
           </p>
         </div>
         <div class="alert-actions">
@@ -111,7 +111,7 @@
         <kbd class="shortcut-pill">Alt+Shift+T</kbd>
       </div>
       <p class="card-desc">
-        Tier 1 scrapes YouTube/HTML5 captions at $0 cost. If unavailable, captures internal tab audio without muting playback.
+        Tier 1 extracts YouTube/HTML5 captions directly. If unavailable, captures internal tab audio without muting playback.
       </p>
       <div id="recording-status-box" class="recording-bar hidden">
         <span class="rec-dot" aria-hidden="true"></span>
@@ -133,13 +133,13 @@
         <kbd class="shortcut-pill">Alt+Shift+S</kbd>
       </div>
       <p class="card-desc">
-        Uses <code>gemini-3.8-flash</code> (<code>thinkingLevel: low</code>), with automatic fallback to $0 Google Drive OCR + PNG upload.
+        Uses <code>gemini-3.8-flash</code> (<code>thinkingLevel: low</code>), with automatic fallback to Google Drive OCR + PNG upload.
       </p>
       <div class="button-row">
         <button type="button" id="capture-screen-btn" class="btn btn-primary">
           Capture Screen
         </button>
-        <span id="force-ocr-pill" class="badge badge-accent hidden">$0 Drive OCR Forced</span>
+        <span id="force-ocr-pill" class="badge badge-accent hidden">Drive OCR Forced</span>
       </div>
     </section>
 
@@ -209,105 +209,13 @@
               </p>
             </section>
 
-            <section class="card" aria-labelledby="meeting-audio-heading">
-              <div class="card-header">
-                <h2 id="meeting-audio-heading">1. Record Meeting Audio (AI Notes)</h2>
-                <span class="badge badge-accent">Gemini 3.8 Flash</span>
-              </div>
-              <p class="card-desc">
-                Captures internal tab audio cleanly (speaker audio only, no mic). Generates Executive Summary, Key Decisions, Action Items, and Clean Transcript.
-              </p>
-              <p class="warn-hint">
-                <strong>Tip:</strong> For calls longer than 15 minutes, click Stop every ~14 min to save Part #1, Part #2 cleanly within Gemini's 20 MB upload cap.
-              </p>
-              <div id="meeting-audio-status-box" class="recording-bar hidden">
-                <span class="rec-dot" aria-hidden="true"></span>
-                <span id="meeting-audio-timer-text">Recording Meeting Audio (No Mic) — 00:00</span>
-              </div>
-              <p id="meeting-audio-feedback" class="inline-feedback hidden" role="status"></p>
-              <div class="button-row">
-                <button type="button" id="meeting-start-audio-btn" class="btn btn-primary">
-                  Start Meeting Audio
-                </button>
-                <button type="button" id="meeting-stop-audio-btn" class="btn btn-danger hidden">
-                  Stop &amp; Summarize Meeting
-                </button>
-              </div>
-            </section>
-
-            <section class="card" aria-labelledby="meeting-cc-heading">
-              <div class="card-header">
-                <h2 id="meeting-cc-heading">2. Live Captions Capture</h2>
-                <span class="badge badge-success">$0 AI Cost</span>
-              </div>
-              <p class="card-desc">
-                Reads live captions directly from the Zoom Web, Google Meet, or GoToMeeting DOM while you watch — no audio upload or Gemini key required. Turn <strong>CC ON</strong> in your meeting first.
-              </p>
-              <div id="meeting-cc-status-box" class="cc-watch-bar hidden">
-                <span class="cc-dot" aria-hidden="true"></span>
-                <span id="meeting-cc-timer-text">Watching Live Captions ($0 Cost) — 00:00</span>
-              </div>
-              <p id="meeting-cc-feedback" class="inline-feedback hidden" role="status"></p>
-              <div class="button-row">
-                <button type="button" id="meeting-start-cc-btn" class="btn btn-secondary">
-                  Start Live Captions ($0)
-                </button>
-                <button type="button" id="meeting-stop-cc-btn" class="btn btn-danger hidden">
-                  Stop &amp; Save Transcript
-                </button>
-              </div>
-            </section>
-
-            <section class="card" aria-labelledby="meeting-screen-heading">
-              <div class="card-header">
-                <h2 id="meeting-screen-heading">3. Local Screen Recording</h2>
-                <span class="badge badge-success">$0 AI Cost</span>
-              </div>
-              <p class="card-desc">
-                Uses your machine's hardware recorder in the background (safe to close Side Panel). Saves directly to <code>Downloads/Courses/&lt;Course&gt;/</code> — works for Zoom Desktop App, Meet, GoTo, or any window.
-              </p>
-              <div class="meeting-meta-row">
-                <label for="screen-capture-mode" class="field-label">Capture Format</label>
-                <select id="screen-capture-mode" class="text-input">
-                  <option value="video-audio" selected>Screen Video + System Audio (.mp4 / .webm)</option>
-                  <option value="audio-only">System Audio Only (.webm)</option>
-                </select>
-              </div>
-              <div class="checkbox-stack">
-                <label for="screen-include-mic-toggle" class="checkbox-label">
-                  <input type="checkbox" id="screen-include-mic-toggle" class="brand-check">
-                  <span>Include my microphone (for meetings where you speak)</span>
-                </label>
-                <label for="screen-ai-summary-toggle" class="checkbox-label">
-                  <input type="checkbox" id="screen-ai-summary-toggle" class="brand-check">
-                  <span>Also generate AI Summary (audio-only tokens; unchecked = 0 tokens)</span>
-                </label>
-              </div>
-              <p class="macos-hint">
-                <strong>macOS tip:</strong> Tick <em>Share audio</em> in the picker, and allow Chrome under <em>System Settings → Privacy &amp; Security → System Audio Recording</em>.
-              </p>
-              <div id="screen-rec-status-box" class="recording-bar hidden">
-                <span class="rec-dot" aria-hidden="true"></span>
-                <span id="screen-rec-timer-text">Recording Screen Locally ($0) — 00:00</span>
-              </div>
-              <p id="meeting-screen-feedback" class="inline-feedback hidden" role="status"></p>
-              <div class="button-row">
-                <button type="button" id="meeting-start-screen-btn" class="btn btn-primary">
-                  Start Screen Recording
-                </button>
-                <button type="button" id="meeting-stop-screen-btn" class="btn btn-danger hidden">
-                  Stop &amp; Save Locally
-                </button>
-              </div>
-            </section>
-
             <section class="card" aria-labelledby="meeting-translate-heading">
               <div class="card-header">
-                <h2 id="meeting-translate-heading">4. Live Translate (EN → 繁體中文)</h2>
-                <span id="translate-engine-badge" class="badge badge-success">$0 On-Device</span>
+                <h2 id="meeting-translate-heading">1. Live Translate (EN → 繁體中文)</h2>
+                <span id="translate-engine-badge" class="badge badge-accent hidden">Gemini Batch (15s)</span>
               </div>
               <p class="card-desc">
-                Translates live Zoom Web, Google Meet, or GoToMeeting English captions on-device using Chrome's <code>Translator</code> API and exports UTF-8 <code>.txt</code> locally at <code>$0</code> AI cost.
+                Translates live Zoom Web, Google Meet, or GoToMeeting English captions using Chrome's built-in <code>Translator</code> API and exports UTF-8 <code>.txt</code> locally.
               </p>
 
               <div id="translate-progress-wrap" class="translate-progress-wrap hidden">
@@ -354,6 +262,74 @@
                 </button>
                 <button type="button" id="meeting-clear-translate-btn" class="btn btn-ghost btn-sm">
                   Clear Buffer
+                </button>
+              </div>
+            </section>
+
+            <section class="card" aria-labelledby="meeting-audio-heading">
+              <div class="card-header">
+                <h2 id="meeting-audio-heading">2. Record Meeting Audio (AI Notes)</h2>
+                <span class="badge badge-accent">Gemini 3.8 Flash</span>
+              </div>
+              <p class="card-desc">
+                Captures internal tab audio cleanly (speaker audio only, no mic). Generates Executive Summary, Key Decisions, Action Items, and Clean Transcript.
+              </p>
+              <p class="warn-hint">
+                <strong>Tip:</strong> For calls longer than 15 minutes, click Stop every ~14 min to save Part #1, Part #2 cleanly within Gemini's 20 MB upload cap.
+              </p>
+              <div id="meeting-audio-status-box" class="recording-bar hidden">
+                <span class="rec-dot" aria-hidden="true"></span>
+                <span id="meeting-audio-timer-text">Recording Meeting Audio (No Mic) — 00:00</span>
+              </div>
+              <p id="meeting-audio-feedback" class="inline-feedback hidden" role="status"></p>
+              <div class="button-row">
+                <button type="button" id="meeting-start-audio-btn" class="btn btn-primary">
+                  Start Meeting Audio
+                </button>
+                <button type="button" id="meeting-stop-audio-btn" class="btn btn-danger hidden">
+                  Stop &amp; Summarize Meeting
+                </button>
+              </div>
+            </section>
+
+            <section class="card" aria-labelledby="meeting-screen-heading">
+              <div class="card-header">
+                <h2 id="meeting-screen-heading">3. Local Screen Recording</h2>
+              </div>
+              <p class="card-desc">
+                Uses your machine's hardware recorder in the background (safe to close Side Panel). Saves directly to <code>Downloads/Courses/&lt;Course&gt;/</code> — works for Zoom Desktop App, Meet, GoTo, or any window.
+              </p>
+              <div class="meeting-meta-row">
+                <label for="screen-capture-mode" class="field-label">Capture Format</label>
+                <select id="screen-capture-mode" class="text-input">
+                  <option value="video-audio" selected>Screen Video + System Audio (.mp4 / .webm)</option>
+                  <option value="audio-only">System Audio Only (.webm)</option>
+                </select>
+              </div>
+              <div class="checkbox-stack">
+                <label for="screen-include-mic-toggle" class="checkbox-label">
+                  <input type="checkbox" id="screen-include-mic-toggle" class="brand-check">
+                  <span>Include my microphone (for meetings where you speak)</span>
+                </label>
+                <label for="screen-ai-summary-toggle" class="checkbox-label">
+                  <input type="checkbox" id="screen-ai-summary-toggle" class="brand-check">
+                  <span>Also generate AI Summary (audio-only)</span>
+                </label>
+              </div>
+              <p class="macos-hint">
+                <strong>macOS tip:</strong> Tick <em>Share audio</em> in the picker, and allow Chrome under <em>System Settings → Privacy &amp; Security → System Audio Recording</em>.
+              </p>
+              <div id="screen-rec-status-box" class="recording-bar hidden">
+                <span class="rec-dot" aria-hidden="true"></span>
+                <span id="screen-rec-timer-text">Recording Screen Locally — 00:00</span>
+              </div>
+              <p id="meeting-screen-feedback" class="inline-feedback hidden" role="status"></p>
+              <div class="button-row">
+                <button type="button" id="meeting-start-screen-btn" class="btn btn-primary">
+                  Start Screen Recording
+                </button>
+                <button type="button" id="meeting-stop-screen-btn" class="btn btn-danger hidden">
+                  Stop &amp; Save Locally
                 </button>
               </div>
             </section>
@@ -441,7 +417,7 @@
           </div>
           <label for="force-drive-ocr-toggle" class="checkbox-label">
             <input type="checkbox" id="force-drive-ocr-toggle" class="brand-check">
-            <span>Force $0 Drive OCR Mode (Skip Gemini API)</span>
+            <span>Force Drive OCR Mode (Skip Gemini API)</span>
           </label>
         </section>
 
