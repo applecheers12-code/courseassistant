@@ -1,0 +1,20 @@
+# macOS & OS artifacts
+.DS_Store
+Thumbs.db
+
+# Environment & API secrets (never commit keys or tokens)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p8
+secrets/
+config.local.json
+
+# Extension manifest contains local OAuth client_id; use manifest.example.json as template
+manifest.json
+
+# Dependencies & logs
+node_modules/
+*.log

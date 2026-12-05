@@ -1,0 +1,67 @@
+{
+  "manifest_version": 3,
+  "name": "Course Companion for NotebookLM",
+  "version": "1.0.0",
+  "description": "Persistent Side Panel CPD & course assistant that routes transcripts, screen captures, and slides to Google Docs, Drive, and NotebookLM.",
+  "minimum_chrome_version": "116",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjrLNP5C+cgCH4vbXcR9UD7up8r82QOKz6dgocgLIUyVnTYeCK12N6YwYc4Q4xXqZIWemVw7tsC+zWcy3kEnOKy2rWrlJdXzQO84B+cTHfeOiu/9Cc13BWq86w16zBT6GL+iUVasgdOvV5sf4jfL4De1FGfFDjQldXpO1ZHRV0gZ19tRBJKBKMS6ZGYxJow5wWYv2261sN5X28O1FMQjECrcoMQJgequNmU+youJwcUvf9E4avaMlIc6xRBxW8/hXyK8Yg/W2pfNykXOFAKpy0DZ3m/66q8IkszLQI2yr32bFYooQfrbedQnvnHFWNTZRgVvI/6QwAAnSt1mYZWdDWwIDAQAB",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "Course Companion for NotebookLM",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "background": {
+    "service_worker": "service-worker.js",
+    "type": "module"
+  },
+  "permissions": [
+    "sidePanel",
+    "activeTab",
+    "scripting",
+    "storage",
+    "tabs",
+    "tabCapture",
+    "desktopCapture",
+    "offscreen",
+    "downloads",
+    "identity"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "commands": {
+    "capture-screen": {
+      "suggested_key": {
+        "default": "Alt+Shift+S",
+        "mac": "Alt+Shift+S"
+      },
+      "description": "Capture visible course screen to Google Docs and NotebookLM"
+    },
+    "toggle-transcript": {
+      "suggested_key": {
+        "default": "Alt+Shift+T",
+        "mac": "Alt+Shift+T"
+      },
+      "description": "Extract video captions or start/stop tab audio capture"
+    }
+  },
+  "oauth2": {
+    "client_id": "YOUR_GOOGLE_OAUTH_CLIENT_ID.apps.googleusercontent.com",
+    "scopes": [
+      "https://www.googleapis.com/auth/drive.file",
+      "https://www.googleapis.com/auth/documents",
+      "https://www.googleapis.com/auth/notebook"
+    ]
+  }
+}

@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CPD Course B: Cloud Security Architecture — Lecture 2</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 820px; margin: 24px auto; padding: 0 16px; color: #0f172a; }
+    .lecture-card { border: 1px solid #cbd5e1; border-radius: 10px; padding: 16px; background: #f8fafc; display: flex; flex-direction: column; gap: 14px; }
+    canvas, video { width: 100%; max-width: 640px; border-radius: 8px; border: 1px solid #94a3b8; background: #ffffff; }
+    .audio-controls { display: flex; align-items: center; gap: 12px; }
+    button { padding: 8px 14px; border-radius: 6px; border: 0; background: #1d4ed8; color: #fff; font-weight: 600; cursor: pointer; }
+    button.stop { background: #dc2626; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>CPD Course B: Cloud Security Architecture</h1>
+    <p>Module 2 — Zero Trust Gateways &amp; Event-Driven Audits (No Captions)</p>
+  </header>
+
+  <main class="lecture-card">
+    <!-- Uncaptioned video element (triggers Tier 2 Audio Capture fallback) -->
+    <video id="uncaptioned-video" controls width="640" height="180" poster="">
+    </video>
+
+    <div>
+      <h2>Architecture Slide Visual</h2>
+      <canvas id="diagram-canvas" width="640" height="320"></canvas>
+    </div>
+
+    <div class="audio-controls">
+      <button type="button" id="play-lecture-audio-btn">Play Lecture Audio</button>
+      <button type="button" id="stop-lecture-audio-btn" class="stop">Stop Audio</button>
+      <span id="audio-state-label">Audio stopped</span>
+    </div>
+  </main>
+
+  <script>
+    const canvas = document.getElementById('diagram-canvas');
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = 'bold 20px system-ui, sans-serif';
+    ctx.fillText('Zero-Trust Cloud Security Pipeline', 28, 42);
+
+    const boxes = [
+      { x: 30, y: 95, w: 160, h: 90, title: 'API Gateway', sub: 'mTLS + OAuth2' },
+      { x: 240, y: 95, w: 160, h: 90, title: 'Policy Engine', sub: 'RBAC / OPA' },
+      { x: 450, y: 95, w: 160, h: 90, title: 'Audit Queue', sub: 'Immutable Log' }
+    ];
+
+    for (const b of boxes) {
+      ctx.fillStyle = '#eff6ff';
+      ctx.strokeStyle = '#1d4ed8';
+      ctx.lineWidth = 2;
+      ctx.fillRect(b.x, b.y, b.w, b.h);
+      ctx.strokeRect(b.x, b.y, b.w, b.h);
+
+      ctx.fillStyle = '#1e3a8a';
+      ctx.font = 'bold 15px system-ui, sans-serif';
+      ctx.fillText(b.title, b.x + 18, b.y + 38);
+
+      ctx.fillStyle = '#334155';
+      ctx.font = '13px system-ui, sans-serif';
+      ctx.fillText(b.sub, b.x + 18, b.y + 64);
+    }
+
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(190, 140);
+    ctx.lineTo(240, 140);
+    ctx.moveTo(400, 140);
+    ctx.lineTo(450, 140);
+    ctx.stroke();
+
+    ctx.fillStyle = '#334155';
+    ctx.font = '13px monospace';
+    ctx.fillText('Rule: Never trust implicit network location; verify token + scope per call.', 28, 250);
+
+    let lectureAudioCtx = null;
+    let lectureOsc = null;
+    let lectureGain = null;
+
+    document.getElementById('play-lecture-audio-btn').addEventListener('click', async () => {
+      if (!lectureAudioCtx) {
+        lectureAudioCtx = new AudioContext();
+      }
+      if (lectureAudioCtx.state === 'suspended') {
+        await lectureAudioCtx.resume();
+      }
+      if (lectureOsc) return;
+
+      lectureOsc = lectureAudioCtx.createOscillator();
+      lectureGain = lectureAudioCtx.createGain();
+      lectureOsc.type = 'sine';
+      lectureOsc.frequency.value = 330;
+      lectureGain.gain.value = 0.08;
+      lectureOsc.connect(lectureGain);
+      lectureGain.connect(lectureAudioCtx.destination);
+      lectureOsc.start();
+      document.getElementById('audio-state-label').textContent = 'Playing lecture tone (330 Hz)';
+    });
+
+    document.getElementById('stop-lecture-audio-btn').addEventListener('click', () => {
+      if (lectureOsc) {
+        lectureOsc.stop();
+        lectureOsc.disconnect();
+        lectureOsc = null;
+      }
+      document.getElementById('audio-state-label').textContent = 'Audio stopped';
+    });
+  </script>
+</body>
+</html>

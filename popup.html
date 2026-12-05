@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Course Companion for NotebookLM (Popup Fallback)</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body data-surface="popup" class="popup-surface">
+  <header class="app-header">
+    <div class="brand-row">
+      <div class="brand-title-group">
+        <img src="icons/icon-48.png" alt="" width="24" height="24" class="brand-icon">
+        <div>
+          <h1>Course Companion</h1>
+          <p class="subtitle">NotebookLM &amp; Google Docs Sync</p>
+        </div>
+      </div>
+      <div class="header-icon-actions">
+        <button
+          type="button"
+          id="dock-sidepanel-btn"
+          class="btn btn-ghost btn-sm hidden"
+          title="Dock into Chrome Side Panel"
+        >
+          Dock Panel
+        </button>
+        <button
+          type="button"
+          id="settings-open"
+          class="btn btn-ghost btn-icon"
+          aria-label="Open Settings"
+          aria-expanded="false"
+          aria-controls="settings-drawer"
+        >
+          ⚙ Settings
+        </button>
+      </div>
+    </div>
+
+    <div class="course-bar">
+      <div class="course-select-wrap">
+        <label for="course-select" class="sr-only">Active Course</label>
+        <select id="course-select" aria-label="Active Course">
+          <option value="">No courses yet — create one</option>
+        </select>
+        <span id="routing-badge" class="badge badge-neutral">Default</span>
+      </div>
+      <div class="course-actions">
+        <button type="button" id="new-course-btn" class="btn btn-primary btn-sm">+ New Course</button>
+        <button type="button" id="open-doc-btn" class="btn btn-secondary btn-sm">Open Study Doc</button>
+        <button type="button" id="open-notebook-btn" class="btn btn-secondary btn-sm">Open in NotebookLM</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="app-main">
+    <section class="banners-stack" aria-live="polite" aria-label="Alerts and Fallbacks">
+      <div id="banner-caption-fallback" class="alert alert-warning hidden" role="alert">
+        <div class="alert-body">
+          <strong>Captions Unavailable — Tier 2 Ready</strong>
+          <p id="banner-caption-reason">No caption track was detected on this video.</p>
+        </div>
+        <div class="alert-actions">
+          <button type="button" id="switch-tab-audio-btn" class="btn btn-warning btn-sm">
+            Switch to Noise-Proof Tab Audio Capture
+          </button>
+          <button type="button" id="dismiss-caption-banner-btn" class="btn btn-ghost btn-sm">Dismiss</button>
+        </div>
+      </div>
+
+      <div id="banner-tab-invocation" class="alert alert-info hidden" role="alert">
+        <div class="alert-body">
+          <strong id="banner-tab-invocation-title">One-Time Tab Activation Needed</strong>
+          <p id="banner-tab-invocation-msg"></p>
+        </div>
+        <div class="alert-actions">
+          <button type="button" id="dismiss-invocation-banner-btn" class="btn btn-ghost btn-sm">Dismiss</button>
+        </div>
+      </div>
+
+      <div id="banner-rate-limit" class="alert alert-accent hidden" role="alert">
+        <div class="alert-body">
+          <strong>$0 Google Drive OCR Fallback Active</strong>
+          <p id="banner-rate-limit-msg">
+            Gemini Free Tier limit reached — switched automatically to $0 Google Drive OCR + Direct Image Save.
+          </p>
+        </div>
+        <div class="alert-actions">
+          <button type="button" id="dismiss-ratelimit-banner-btn" class="btn btn-ghost btn-sm">Dismiss</button>
+        </div>
+      </div>
+    </section>
+
+    <div class="tabs-shell">
+      <div class="tablist" focusgroup="tablist nomemory" aria-label="Companion modes">
+        <button type="button" id="tab-course" class="tab-btn" aria-selected="true" focusgroupstart>
+          Course Study
+        </button>
+        <button type="button" id="tab-meeting" class="tab-btn" aria-selected="false">
+          Record Meeting
+        </button>
+      </div>
+
+      <div class="tabpanels-grid">
+        <div id="panel-course" role="tabpanel" aria-labelledby="tab-course">
+          <div class="tabpanel-body">
+            <section class="card" aria-labelledby="transcript-heading">
+      <div class="card-header">
+        <h2 id="transcript-heading">1. Video Transcript</h2>
+        <kbd class="shortcut-pill">Alt+Shift+T</kbd>
+      </div>
+      <p class="card-desc">
+        Tier 1 scrapes YouTube/HTML5 captions at $0 cost. If unavailable, captures internal tab audio without muting playback.
+      </p>
+      <div id="recording-status-box" class="recording-bar hidden">
+        <span class="rec-dot" aria-hidden="true"></span>
+        <span id="recording-timer-text">Recording Tab Audio (Unmuted) — 00:00</span>
+      </div>
+      <div class="button-row">
+        <button type="button" id="record-transcript-btn" class="btn btn-primary">
+          Record Video Transcript
+        </button>
+        <button type="button" id="stop-audio-btn" class="btn btn-danger hidden">
+          Stop &amp; Generate Study Notes
+        </button>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="screen-heading">
+      <div class="card-header">
+        <h2 id="screen-heading">2. Visual Slide &amp; Diagram Capture</h2>
+        <kbd class="shortcut-pill">Alt+Shift+S</kbd>
+      </div>
+      <p class="card-desc">
+        Uses <code>gemini-3.8-flash</code> (<code>thinkingLevel: low</code>), with automatic fallback to $0 Google Drive OCR + PNG upload.
+      </p>
+      <div class="button-row">
+        <button type="button" id="capture-screen-btn" class="btn btn-primary">
+          Capture Screen
+        </button>
+        <span id="force-ocr-pill" class="badge badge-accent hidden">$0 Drive OCR Forced</span>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="materials-heading">
+      <div class="card-header">
+        <h2 id="materials-heading">3. Course Materials</h2>
+        <span class="badge badge-neutral">Single Consolidated Notes + Sources</span>
+      </div>
+      <label for="auto-folder-toggle" class="checkbox-label">
+        <input type="checkbox" id="auto-folder-toggle" class="brand-check">
+        <span>Route downloads to <code>Courses/&lt;Course Name&gt;/</code></span>
+      </label>
+
+      <div id="download-prompt-banner" class="alert alert-info hidden" role="status">
+        <p id="download-prompt-text"></p>
+      </div>
+
+      <ul id="downloads-list" class="downloads-list" aria-label="Routed course downloads">
+        <li class="empty-hint">No routed downloads yet for this session.</li>
+      </ul>
+
+      <div id="materials-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop PDF slides or PNG diagrams to upload to Drive and NotebookLM">
+        <p class="dropzone-title">Drop PDF slides or PNG diagrams here</p>
+        <p class="dropzone-sub">Reliable fallback for authenticated LMS downloads</p>
+        <input type="file" id="materials-file-input" class="file-input-hidden" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.md,.docx,.pptx">
+        <button type="button" id="choose-material-file-btn" class="btn btn-secondary btn-sm">
+          Choose File to Upload
+        </button>
+      </div>
+    </section>
+
+    <section id="manual-notebook-card" class="card hidden" aria-labelledby="manual-nb-heading">
+      <div class="card-header">
+        <h2 id="manual-nb-heading">NotebookLM Link (Local Mode)</h2>
+      </div>
+      <div class="inline-form">
+        <label for="manual-notebook-url-input" class="sr-only">Manual NotebookLM URL</label>
+        <input
+          type="url"
+          id="manual-notebook-url-input"
+          placeholder="https://notebooklm.google.com/notebook/..."
+        >
+        <button type="button" id="save-manual-notebook-btn" class="btn btn-secondary btn-sm">Save Link</button>
+      </div>
+    </section>
+          </div>
+        </div>
+
+        <div id="panel-meeting" role="tabpanel" aria-labelledby="tab-meeting" hidden="until-found">
+          <div class="tabpanel-body">
+            <section class="card" aria-labelledby="meeting-setup-heading">
+              <div class="card-header">
+                <h2 id="meeting-setup-heading">Web Meeting Target</h2>
+                <span id="meeting-platform-badge" class="badge badge-neutral">Zoom / Meet / GoTo</span>
+              </div>
+              <div class="meeting-meta-row">
+                <label for="meeting-title-input" class="field-label">Meeting Title (Google Doc Heading 1)</label>
+                <input
+                  type="text"
+                  id="meeting-title-input"
+                  class="text-input"
+                  placeholder="e.g., Weekly Architecture Sync"
+                >
+              </div>
+              <p class="card-desc">
+                Auto-detects <strong>Zoom Web</strong>, <strong>Google Meet</strong>, and <strong>GoToMeeting</strong> tabs and files under the selected course Study Doc.
+              </p>
+            </section>
+
+            <section class="card" aria-labelledby="meeting-audio-heading">
+              <div class="card-header">
+                <h2 id="meeting-audio-heading">1. Record Meeting Audio (AI Notes)</h2>
+                <span class="badge badge-accent">Gemini 3.8 Flash</span>
+              </div>
+              <p class="card-desc">
+                Captures internal tab audio cleanly (speaker audio only, no mic). Generates Executive Summary, Key Decisions, Action Items, and Clean Transcript.
+              </p>
+              <p class="warn-hint">
+                <strong>Tip:</strong> For calls longer than 15 minutes, click Stop every ~14 min to save Part #1, Part #2 cleanly within Gemini's 20 MB upload cap.
+              </p>
+              <div id="meeting-audio-status-box" class="recording-bar hidden">
+                <span class="rec-dot" aria-hidden="true"></span>
+                <span id="meeting-audio-timer-text">Recording Meeting Audio (No Mic) — 00:00</span>
+              </div>
+              <p id="meeting-audio-feedback" class="inline-feedback hidden" role="status"></p>
+              <div class="button-row">
+                <button type="button" id="meeting-start-audio-btn" class="btn btn-primary">
+                  Start Meeting Audio
+                </button>
+                <button type="button" id="meeting-stop-audio-btn" class="btn btn-danger hidden">
+                  Stop &amp; Summarize Meeting
+                </button>
+              </div>
+            </section>
+
+            <section class="card" aria-labelledby="meeting-cc-heading">
+              <div class="card-header">
+                <h2 id="meeting-cc-heading">2. Live Captions Capture</h2>
+                <span class="badge badge-success">$0 AI Cost</span>
+              </div>
+              <p class="card-desc">
+                Reads live captions directly from the Zoom Web, Google Meet, or GoToMeeting DOM while you watch — no audio upload or Gemini key required. Turn <strong>CC ON</strong> in your meeting first.
+              </p>
+              <div id="meeting-cc-status-box" class="cc-watch-bar hidden">
+                <span class="cc-dot" aria-hidden="true"></span>
+                <span id="meeting-cc-timer-text">Watching Live Captions ($0 Cost) — 00:00</span>
+              </div>
+              <p id="meeting-cc-feedback" class="inline-feedback hidden" role="status"></p>
+              <div class="button-row">
+                <button type="button" id="meeting-start-cc-btn" class="btn btn-secondary">
+                  Start Live Captions ($0)
+                </button>
+                <button type="button" id="meeting-stop-cc-btn" class="btn btn-danger hidden">
+                  Stop &amp; Save Transcript
+                </button>
+              </div>
+            </section>
+
+            <section class="card" aria-labelledby="meeting-screen-heading">
+              <div class="card-header">
+                <h2 id="meeting-screen-heading">3. Local Screen Recording</h2>
+                <span class="badge badge-success">$0 AI Cost</span>
+              </div>
+              <p class="card-desc">
+                Uses your machine's hardware recorder in the background (safe to close Side Panel). Saves directly to <code>Downloads/Courses/&lt;Course&gt;/</code> — works for Zoom Desktop App, Meet, GoTo, or any window.
+              </p>
+              <div class="meeting-meta-row">
+                <label for="screen-capture-mode" class="field-label">Capture Format</label>
+                <select id="screen-capture-mode" class="text-input">
+                  <option value="video-audio" selected>Screen Video + System Audio (.mp4 / .webm)</option>
+                  <option value="audio-only">System Audio Only (.webm)</option>
+                </select>
+              </div>
+              <div class="checkbox-stack">
+                <label for="screen-include-mic-toggle" class="checkbox-label">
+                  <input type="checkbox" id="screen-include-mic-toggle" class="brand-check">
+                  <span>Include my microphone (for meetings where you speak)</span>
+                </label>
+                <label for="screen-ai-summary-toggle" class="checkbox-label">
+                  <input type="checkbox" id="screen-ai-summary-toggle" class="brand-check">
+                  <span>Also generate AI Summary (audio-only tokens; unchecked = 0 tokens)</span>
+                </label>
+              </div>
+              <p class="macos-hint">
+                <strong>macOS tip:</strong> Tick <em>Share audio</em> in the picker, and allow Chrome under <em>System Settings → Privacy &amp; Security → System Audio Recording</em>.
+              </p>
+              <div id="screen-rec-status-box" class="recording-bar hidden">
+                <span class="rec-dot" aria-hidden="true"></span>
+                <span id="screen-rec-timer-text">Recording Screen Locally ($0) — 00:00</span>
+              </div>
+              <p id="meeting-screen-feedback" class="inline-feedback hidden" role="status"></p>
+              <div class="button-row">
+                <button type="button" id="meeting-start-screen-btn" class="btn btn-primary">
+                  Start Screen Recording
+                </button>
+                <button type="button" id="meeting-stop-screen-btn" class="btn btn-danger hidden">
+                  Stop &amp; Save Locally
+                </button>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <section class="card" aria-labelledby="notes-heading">
+      <div class="card-header">
+        <h2 id="notes-heading">Activity &amp; Sync Log</h2>
+        <div class="header-mini-actions">
+          <button type="button" id="copy-notes-btn" class="btn btn-ghost btn-sm">Copy Notes</button>
+          <button type="button" id="download-notes-btn" class="btn btn-secondary btn-sm">Download .md</button>
+        </div>
+      </div>
+      <details id="latest-notes-details">
+        <summary>Preview Consolidated Course Notes</summary>
+        <pre id="notes-preview-code" class="notes-preview" role="region" aria-label="Consolidated study notes preview" tabindex="0"><code>No notes captured for the active course yet.</code></pre>
+      </details>
+      <ul id="activity-log-list" class="log-list" aria-label="Extension status log">
+        <li class="empty-hint">Ready. Create or select a course to start.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    <span id="footer-auth-summary">Local Mode</span>
+    <span id="footer-course-summary">No active course</span>
+  </footer>
+
+  <!-- + New Course Modal Dialog -->
+  <dialog id="new-course-dialog" aria-labelledby="new-course-title" closedby="any">
+    <form id="new-course-form" method="dialog" class="modal-form">
+      <h1 id="new-course-title">Create New Course</h1>
+      <p class="modal-subtitle">
+        Creates <code>Courses/&lt;Name&gt;</code>, a Study Notes Google Doc, and a NotebookLM project when signed in.
+      </p>
+
+      <div class="field-group">
+        <label for="new-course-name">Course Name</label>
+        <input type="text" id="new-course-name" required placeholder="e.g. Cloud Security CPD 2026" autofocus>
+      </div>
+
+      <div class="field-group">
+        <label for="new-course-pattern">URL Auto-Match Pattern (optional)</label>
+        <input type="text" id="new-course-pattern" placeholder="e.g. https://lms.example.com/ml*">
+      </div>
+
+      <div class="field-group">
+        <label for="new-course-manual-url">Manual NotebookLM URL (optional / Local Mode)</label>
+        <input type="url" id="new-course-manual-url" placeholder="https://notebooklm.google.com/notebook/...">
+      </div>
+
+      <div class="modal-actions">
+        <button type="submit" value="cancel" formnovalidate class="btn btn-ghost">Cancel</button>
+        <button type="submit" value="create" class="btn btn-primary">Create Course</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Settings Navigation Drawer -->
+  <dialog class="Drawer" id="settings-drawer" aria-labelledby="settings-drawer-title">
+    <div class="Drawer-scroller">
+      <aside class="Drawer-sheet" aria-label="Settings panel">
+        <div class="drawer-header">
+          <h1 id="settings-drawer-title">Settings</h1>
+          <button type="button" id="settings-close" class="btn btn-ghost btn-sm" autofocus aria-label="Close settings">
+            ✕ Close
+          </button>
+        </div>
+
+        <section class="drawer-section" aria-labelledby="gemini-settings-heading">
+          <h2 id="gemini-settings-heading">Gemini Free Tier API</h2>
+          <p class="drawer-hint">
+            Stored strictly in <code>chrome.storage.local</code>. Uses <code>gemini-3.8-flash</code> with <code>thinkingLevel: "low"</code>.
+          </p>
+          <div class="field-group">
+            <label for="gemini-key-input">Gemini API Key</label>
+            <input type="password" id="gemini-key-input" placeholder="AIza..." autocomplete="off">
+          </div>
+          <div class="button-row">
+            <button type="button" id="save-gemini-key-btn" class="btn btn-primary btn-sm">Save Key</button>
+            <button type="button" id="clear-gemini-key-btn" class="btn btn-ghost btn-sm">Clear Key</button>
+          </div>
+          <label for="force-drive-ocr-toggle" class="checkbox-label">
+            <input type="checkbox" id="force-drive-ocr-toggle" class="brand-check">
+            <span>Force $0 Drive OCR Mode (Skip Gemini API)</span>
+          </label>
+        </section>
+
+        <section class="drawer-section" aria-labelledby="google-oauth-heading">
+          <h2 id="google-oauth-heading">Google OAuth 2.0 &amp; APIs</h2>
+          <div class="oauth-card">
+            <div class="oauth-user-line">
+              <span class="oauth-label">Account:</span>
+              <strong id="oauth-email-display">Not signed in (Local Mode)</strong>
+            </div>
+            <ul class="status-pills" aria-label="API connection indicators">
+              <li>Drive: <span id="status-drive" class="badge badge-neutral">unconfigured</span></li>
+              <li>Docs: <span id="status-docs" class="badge badge-neutral">unconfigured</span></li>
+              <li>NotebookLM: <span id="status-notebook" class="badge badge-neutral">unconfigured</span></li>
+            </ul>
+            <div class="button-row">
+              <button type="button" id="google-signin-btn" class="btn btn-primary btn-sm">Sign in with Google</button>
+              <button type="button" id="google-signout-btn" class="btn btn-secondary btn-sm hidden">Sign Out</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="drawer-section" aria-labelledby="shortcuts-heading">
+          <h2 id="shortcuts-heading">Keyboard Shortcuts</h2>
+          <ul class="shortcuts-list">
+            <li><span>Capture Screen</span><kbd>Alt+Shift+S</kbd></li>
+            <li><span>Record / Stop Transcript</span><kbd>Alt+Shift+T</kbd></li>
+          </ul>
+        </section>
+      </aside>
+    </div>
+  </dialog>
+
+  <script type="module" src="sidepanel.js"></script>
+</body>
+</html>
