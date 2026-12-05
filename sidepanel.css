@@ -260,9 +260,27 @@ body.popup-surface {
   transition: background-color 0.15s ease, border-color 0.15s ease;
 }
 
-.btn:disabled {
-  opacity: 0.55;
+.btn:disabled,
+.btn.is-processing {
+  background-color: #cbd5e1 !important;
+  border-color: #94a3b8 !important;
+  color: #475569 !important;
+  opacity: 0.9;
+  cursor: wait;
+}
+
+.btn:disabled:not(.is-processing) {
+  opacity: 0.6;
   cursor: not-allowed;
+}
+
+@media (prefers-color-scheme: dark) {
+  .btn:disabled,
+  .btn.is-processing {
+    background-color: #334155 !important;
+    border-color: #475569 !important;
+    color: #cbd5e1 !important;
+  }
 }
 
 .btn-sm {
@@ -981,4 +999,88 @@ dialog::backdrop {
   background-color: #ecfdf5;
   border-color: #a7f3d0;
   color: #065f46;
+}
+
+/* --- Live Translate (EN -> zh-Hant) Feed & Model Progress --- */
+.translate-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-color);
+}
+
+.translate-progress-wrap progress {
+  width: 100%;
+  height: 8px;
+  accent-color: var(--brand-color);
+}
+
+.translate-progress-text {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.translate-feed {
+  max-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-subtle);
+}
+
+.translate-committed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.translate-row {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.translate-meta {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.translate-en {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-primary);
+}
+
+.translate-zh {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--brand-color);
+}
+
+.translate-zh-pending {
+  color: var(--text-secondary);
+  font-weight: 400;
+  font-style: italic;
+}
+
+.translate-interim {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px dashed var(--border-color);
+  font-size: 11.5px;
+  font-style: italic;
+  color: var(--text-secondary);
 }

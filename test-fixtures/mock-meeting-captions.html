@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Meet - Architecture Live Translate Test</title>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 20px; background: #0f172a; color: #f8fafc; }
+    .meet-shell { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    [role="region"] { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 14px; min-height: 120px; }
+    .caption-item { margin-bottom: 10px; }
+    .zs7s8d { font-weight: 700; color: #93c5fd; margin-right: 6px; }
+    .iTTPOb { color: #f8fafc; }
+    .controls { display: flex; gap: 8px; }
+    button { padding: 8px 12px; border-radius: 6px; border: 0; background: #2563eb; color: white; cursor: pointer; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <main class="meet-shell">
+    <h1>Mock Google Meet Session (Live Captions)</h1>
+    <div class="controls">
+      <button type="button" id="emit-stream-btn">Emit Sample Meeting Captions</button>
+    </div>
+    <div id="captions-region" role="region" aria-label="Captions">
+      <div class="caption-item">
+        <span class="zs7s8d">Alice</span>
+        <span class="iTTPOb">Good morning team.</span>
+      </div>
+    </div>
+  </main>
+  <script>
+    const region = document.getElementById('captions-region');
+    document.getElementById('emit-stream-btn').addEventListener('click', () => {
+      region.innerHTML = '';
+      const row1 = document.createElement('div');
+      row1.className = 'caption-item';
+      row1.innerHTML = '<span class="zs7s8d">Alice</span><span class="iTTPOb">Let us review the Q4</span>';
+      region.appendChild(row1);
+
+      setTimeout(() => {
+        row1.querySelector('.iTTPOb').textContent = 'Let us review the Q4 rollout timeline today.';
+      }, 250);
+
+      setTimeout(() => {
+        const row2 = document.createElement('div');
+        row2.className = 'caption-item';
+        row2.innerHTML = '<span class="zs7s8d">Bob</span><span class="iTTPOb">Agreed, the on-device translator keeps AI costs at zero</span>';
+        region.appendChild(row2);
+      }, 650);
+    });
+  </script>
+</body>
+</html>

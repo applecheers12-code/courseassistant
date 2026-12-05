@@ -30,8 +30,11 @@ import {
   analyzeMeetingAudio,
   analyzeRecordedAudio,
   analyzeScreenCapture,
-  GeminiFallbackError
+  GeminiFallbackError,
+  transcribeAndTranslateAudioChunk,
+  translateMeetingBatch
 } from './lib/gemini-api.js';
+import { formatTranslatedTxt } from './lib/translator.js';
 import {
   detectMeetingPlatform,
   startMeetingCaptionWatcher,
@@ -46,6 +49,8 @@ import {
   addRecentDownload,
   appendActivityLog,
   appendCourseMarkdownCache,
+  appendLiveTranslateEntry,
+  clearLiveTranslateBuffer,
   clearTabOverride,
   deleteCourse,
   getActivityLog,
@@ -53,6 +58,8 @@ import {
   getCourseLectureState,
   getCourseMarkdownCache,
   getCourses,
+  getLiveTranslateBuffer,
+  getLiveTranslateSession,
   getLocalSettings,
   getMeetingCcSession,
   getOAuthProfile,
@@ -64,6 +71,7 @@ import {
   getTestMode,
   saveLocalSettings,
   setBanner,
+  setLiveTranslateSession,
   setMeetingCcSession,
   setPendingForceTranscriptKey,
   setRecordingSession,
@@ -72,6 +80,7 @@ import {
   setTestMode,
   updateCourse,
   updateCourseLectureState,
+  updateLiveTranslateEntries,
   updateRecentDownload,
   upsertCourse
 } from './lib/storage.js';
@@ -531,15 +540,19 @@ async function closeOffscreenIfOpen({ force = false } = {}) {
 }
 
 async function refreshExtensionBadge() {
-  const [recSession, screenSession, ccSession] = await Promise.all([
+  const [recSession, screenSession, ccSession, translateSession] = await Promise.all([
     getRecordingSession(),
     getScreenRecordingSession(),
-    getMeetingCcSession()
+    getMeetingCcSession(),
+    getLiveTranslateSession()
   ]);
 
   if (recSession.state === 'recording' || screenSession.state === 'recording') {
     await chrome.action.setBadgeText({ text: 'REC' }).catch(() => {});
     await chrome.action.setBadgeBackgroundColor({ color: '#DC2626' }).catch(() => {});
+  } else if (translateSession.state === 'running') {
+    await chrome.action.setBadgeText({ text: 'TR' }).catch(() => {});
+    await chrome.action.setBadgeBackgroundColor({ color: '#2563EB' }).catch(() => {});
   } else if (ccSession.state === 'watching') {
     await chrome.action.setBadgeText({ text: 'CC' }).catch(() => {});
     await chrome.action.setBadgeBackgroundColor({ color: '#059669' }).catch(() => {});
@@ -1677,6 +1690,302 @@ async function handleStopScreenRecording() {
   }
 }
 
+// ============================================================================
+// Live Translate (EN -> zh-Hant): Panel-close-safe buffering + .txt BOM export
+// ============================================================================
+
+let liveTranslateAudioFallbackTimer = null;
+let liveTranslateAudioChunkBusy = false;
+
+function stopLiveTranslateAudioFallbackLoop() {
+  if (liveTranslateAudioFallbackTimer !== null) {
+    clearInterval(liveTranslateAudioFallbackTimer);
+    liveTranslateAudioFallbackTimer = null;
+  }
+}
+
+async function runSingleLiveTranslateAudioChunk() {
+  if (liveTranslateAudioChunkBusy) return;
+  const session = await getLiveTranslateSession();
+  if (session.state !== 'running' || !session.audioFallbackEnabled || !session.tabId) return;
+
+  // Skip audio chunk if live DOM captions were seen recently (< 19s ago)
+  if (session.lastCaptionAt && Date.now() - Date.parse(session.lastCaptionAt) < 19000) {
+    return;
+  }
+
+  const recSession = await getRecordingSession();
+  if (recSession.state !== 'idle') return;
+
+  liveTranslateAudioChunkBusy = true;
+  try {
+    const courses = await getCourses();
+    const course = courses.find((c) => c.id === session.courseId) || (await resolveActiveCourse());
+    const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: session.tabId });
+    if (!streamId) return;
+
+    await ensureOffscreenDocument();
+    const startResp = await chrome.runtime.sendMessage({
+      target: 'offscreen',
+      type: 'OFFSCREEN_START_CAPTURE',
+      streamId
+    });
+    if (!startResp?.ok) return;
+
+    await new Promise((r) => setTimeout(r, 15000));
+    const latestSession = await getLiveTranslateSession();
+    const stopResp = await chrome.runtime
+      .sendMessage({ target: 'offscreen', type: 'OFFSCREEN_STOP_CAPTURE' })
+      .catch(() => null);
+    await closeOffscreenIfOpen().catch(() => {});
+
+    if (latestSession.state !== 'running' || !stopResp?.ok || !stopResp.base64Audio) return;
+
+    const lines = await transcribeAndTranslateAudioChunk(stopResp.base64Audio, stopResp.mimeType, {
+      courseName: course?.name || 'Meeting',
+      meetingTitle: session.meetingTitle || 'Meeting'
+    });
+    for (const line of lines) {
+      await appendLiveTranslateEntry({
+        id: `lt-aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: new Date().toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit'
+        }),
+        speaker: line.speaker,
+        en: line.en,
+        zhHant: line.zhHant
+      });
+    }
+    if (lines.length > 0) {
+      notifyUiStateChanged();
+    }
+  } catch {
+    await closeOffscreenIfOpen().catch(() => {});
+  } finally {
+    liveTranslateAudioChunkBusy = false;
+  }
+}
+
+async function handleStartLiveTranslate({
+  targetTabId = null,
+  meetingTitle = '',
+  platform = null,
+  engine = 'on-device',
+  exportMode = 'bilingual',
+  audioFallbackEnabled = false,
+  clearPrevious = true
+} = {}) {
+  const current = await getLiveTranslateSession();
+  if (current.state === 'running' || current.state === 'stopping') {
+    return { ok: false, error: `Live Translate is already ${current.state}.` };
+  }
+
+  const course = await resolveActiveCourse();
+  if (!course) {
+    return { ok: false, error: 'Select or create a course before starting Live Translate.' };
+  }
+
+  const tab = targetTabId
+    ? (await chrome.tabs.get(targetTabId).catch(() => null)) || (await getCurrentActiveTab())
+    : await getCurrentActiveTab();
+
+  if (!tab?.id || !tab.url || !/^https?:/i.test(tab.url)) {
+    const errMsg = 'Switch to your Zoom Web, Google Meet, or GoToMeeting tab before starting Live Translate.';
+    await appendActivityLog('warning', errMsg, course.name);
+    notifyUiStateChanged();
+    return { ok: false, error: errMsg };
+  }
+
+  const detectedPlatform = platform || detectMeetingPlatform(tab.url);
+  const meetingCtx = deriveMeetingContext(tab.url, tab.title || '', meetingTitle, detectedPlatform);
+
+  if (clearPrevious !== false) {
+    await clearLiveTranslateBuffer();
+  }
+
+  try {
+    const injections = await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: true },
+      func: startMeetingCaptionWatcher,
+      args: [detectedPlatform?.id || null, { liveTranslate: true }]
+    });
+    const frameResults = (injections || []).map((entry) => entry?.result).filter(Boolean);
+    const started = frameResults.find((r) => r.ok) || frameResults[0];
+    if (!started?.ok) {
+      throw new Error(started?.error || 'Could not initialize Live Translate caption observer.');
+    }
+
+    await setLiveTranslateSession({
+      state: 'running',
+      tabId: tab.id,
+      courseId: course.id,
+      startedAt: new Date().toISOString(),
+      meetingTitle: meetingCtx.meetingTitle,
+      platform: detectedPlatform || { id: started.platformId || 'generic', label: meetingCtx.platformLabel },
+      engine: engine === 'gemini-batch' ? 'gemini-batch' : 'on-device',
+      exportMode: exportMode === 'zh-only' ? 'zh-only' : 'bilingual',
+      audioFallbackEnabled: Boolean(audioFallbackEnabled),
+      lastCaptionAt: null
+    });
+
+    await refreshExtensionBadge();
+
+    stopLiveTranslateAudioFallbackLoop();
+    if (audioFallbackEnabled) {
+      liveTranslateAudioFallbackTimer = setInterval(() => {
+        runSingleLiveTranslateAudioChunk().catch(() => {});
+      }, 20000);
+    }
+
+    await appendActivityLog(
+      'info',
+      `Started Live Translate (EN -> 繁體中文, ${engine === 'gemini-batch' ? 'Gemini batch fallback' : '$0 on-device'}) for "${meetingCtx.meetingTitle}".`,
+      course.name
+    );
+    notifyUiStateChanged();
+    return {
+      ok: true,
+      platform: meetingCtx.platformLabel,
+      meetingTitle: meetingCtx.meetingTitle
+    };
+  } catch (err) {
+    const msg = err?.message || String(err);
+    await appendActivityLog('error', `Failed starting Live Translate: ${msg}`, course.name);
+    notifyUiStateChanged();
+    return { ok: false, error: msg };
+  }
+}
+
+async function handleStopLiveTranslate() {
+  const session = await getLiveTranslateSession();
+  stopLiveTranslateAudioFallbackLoop();
+
+  if (session.state !== 'running') {
+    // Keep buffer intact even if already stopped
+    return { ok: true, bufferCount: (await getLiveTranslateBuffer()).length };
+  }
+
+  await setLiveTranslateSession({ state: 'stopping' });
+  notifyUiStateChanged();
+
+  if (session.tabId) {
+    try {
+      const injections = await chrome.scripting.executeScript({
+        target: { tabId: session.tabId, allFrames: true },
+        func: stopAndCollectMeetingCaptions
+      });
+      // Capture any remaining uncommitted text if caption watcher held entries that were not committed yet
+      for (const inj of injections || []) {
+        const res = inj?.result;
+        if (res?.ok && Array.isArray(res.entries) && res.entries.length > 0) {
+          const currentBuf = await getLiveTranslateBuffer();
+          if (currentBuf.length === 0) {
+            for (const entry of res.entries) {
+              await appendLiveTranslateEntry({
+                timestamp: entry.timestamp,
+                speaker: entry.speaker,
+                en: entry.text,
+                zhHant: ''
+              });
+            }
+          }
+        }
+      }
+    } catch {
+      // Tab may have closed mid-meeting — buffer already persisted safely in storage.local!
+    }
+  }
+
+  // IMPORTANT: Intentionally preserve liveTranslateBuffer so user can inspect, switch modes, and export .txt!
+  await setLiveTranslateSession({
+    state: 'idle',
+    tabId: null,
+    startedAt: null
+  });
+  await refreshExtensionBadge();
+
+  const buffer = await getLiveTranslateBuffer();
+  const courses = await getCourses();
+  const course = courses.find((c) => c.id === session.courseId) || (await resolveActiveCourse());
+  await appendActivityLog(
+    'info',
+    `Stopped Live Translate — ${buffer.length} line(s) retained safely in buffer for .txt export.`,
+    course?.name || ''
+  );
+  notifyUiStateChanged();
+  return { ok: true, bufferCount: buffer.length };
+}
+
+async function handleExportLiveTranslateTxt({ mode = null } = {}) {
+  const [buffer, session, course] = await Promise.all([
+    getLiveTranslateBuffer(),
+    getLiveTranslateSession(),
+    resolveActiveCourse()
+  ]);
+
+  if (!buffer.length) {
+    return { ok: false, error: 'Translation buffer is empty. Start Live Translate on a meeting first.' };
+  }
+
+  const effectiveCourse = course || { id: 'default', name: 'General' };
+  const resolvedMode = mode === 'zh-only' || mode === 'bilingual' ? mode : session.exportMode || 'bilingual';
+  const resolvedTitle = session.meetingTitle || 'Meeting Live Translate';
+
+  const txtContent = formatTranslatedTxt(buffer, {
+    mode: resolvedMode,
+    meetingTitle: resolvedTitle,
+    courseName: effectiveCourse.name
+  });
+
+  const safeCourse = sanitizeFolderName(effectiveCourse.name);
+  const safeTitle = sanitizeFolderName(resolvedTitle).slice(0, 60) || 'Meeting';
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 16);
+  const suffix = resolvedMode === 'zh-only' ? 'zh-Hant' : 'bilingual';
+  const filename = `${safeTitle}-${suffix}-${stamp}.txt`;
+  const relativePath = `Courses/${safeCourse}/${filename}`;
+
+  const utf8Bytes = new TextEncoder().encode(txtContent);
+  const base64Txt = arrayBufferToBase64(utf8Bytes.buffer);
+  const dataUrl = `data:text/plain;charset=utf-8;base64,${base64Txt}`;
+
+  const downloadId = await downloadToCourseSubfolder({
+    url: dataUrl,
+    relativePath
+  });
+
+  await addRecentDownload({
+    downloadId,
+    courseId: effectiveCourse.id,
+    courseName: effectiveCourse.name,
+    filename,
+    relativePath,
+    url: '',
+    finalUrl: '',
+    mime: 'text/plain',
+    timestamp: new Date().toISOString(),
+    syncedToDrive: false,
+    syncedToNotebook: false,
+    syncStatus: 'local-only',
+    syncMessage: `Live Translate (${buffer.length} lines) — Downloads/${relativePath}`
+  });
+
+  await appendActivityLog(
+    'success',
+    `Exported ${buffer.length} translated line(s) (UTF-8 BOM .txt) to Downloads/${relativePath}.`,
+    effectiveCourse.name
+  );
+  notifyUiStateChanged();
+  return {
+    ok: true,
+    downloadId,
+    filename,
+    relativePath,
+    lineCount: buffer.length
+  };
+}
+
 /**
  * Capture visible tab PNG -> Primary Gemini 3.8 Flash OR Mandatory 429 / No-Key / Force-$0 Drive OCR fallback.
  */
@@ -2023,6 +2332,8 @@ async function buildUiStateSnapshot() {
     recordingSession,
     meetingCcSession,
     screenRecordingSession,
+    liveTranslateSession,
+    liveTranslateBuffer,
     banners,
     recentDownloads,
     activityLog,
@@ -2035,6 +2346,8 @@ async function buildUiStateSnapshot() {
     getRecordingSession(),
     getMeetingCcSession(),
     getScreenRecordingSession(),
+    getLiveTranslateSession(),
+    getLiveTranslateBuffer(),
     getBanners(),
     getRecentDownloads(),
     getActivityLog(),
@@ -2069,6 +2382,8 @@ async function buildUiStateSnapshot() {
     recordingSession,
     meetingCcSession,
     screenRecordingSession,
+    liveTranslateSession,
+    liveTranslateBuffer,
     banners,
     recentDownloads,
     activityLog,
@@ -2376,6 +2691,78 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         case 'STOP_SCREEN_RECORDING':
         case 'OFFSCREEN_SCREEN_TRACK_ENDED': {
           const res = await handleStopScreenRecording();
+          sendResponse({ ...res, state: await buildUiStateSnapshot() });
+          break;
+        }
+        case 'START_LIVE_TRANSLATE': {
+          const res = await handleStartLiveTranslate({
+            targetTabId: message.targetTabId || null,
+            meetingTitle: message.meetingTitle || '',
+            platform: message.platform || null,
+            engine: message.engine || 'on-device',
+            exportMode: message.exportMode || 'bilingual',
+            audioFallbackEnabled: Boolean(message.audioFallbackEnabled),
+            clearPrevious: message.clearPrevious !== false
+          });
+          sendResponse({ ...res, state: await buildUiStateSnapshot() });
+          break;
+        }
+        case 'STOP_LIVE_TRANSLATE': {
+          const res = await handleStopLiveTranslate();
+          sendResponse({ ...res, state: await buildUiStateSnapshot() });
+          break;
+        }
+        case 'MEETING_TRANSLATE_COMMIT': {
+          // Guardrail 1: Persist finalized English utterance immediately in service-worker storage,
+          // even when Side Panel is closed (zhHant: '' backfilled on reopen or before export).
+          const entry = message.entry || {};
+          const nextBuffer = await appendLiveTranslateEntry({
+            id: entry.id,
+            timestamp: entry.timestamp,
+            speaker: entry.speaker,
+            en: entry.en,
+            zhHant: entry.zhHant || ''
+          });
+          await setLiveTranslateSession({ lastCaptionAt: new Date().toISOString() });
+          notifyUiStateChanged();
+          sendResponse({ ok: true, count: nextBuffer.length });
+          break;
+        }
+        case 'SAVE_LIVE_TRANSLATIONS': {
+          const nextBuffer = await updateLiveTranslateEntries(message.translations || {});
+          notifyUiStateChanged();
+          sendResponse({ ok: true, bufferCount: nextBuffer.length, state: await buildUiStateSnapshot() });
+          break;
+        }
+        case 'TRANSLATE_BATCH_GEMINI': {
+          const translations = await translateMeetingBatch(message.items || []);
+          const nextBuffer = await updateLiveTranslateEntries(translations);
+          notifyUiStateChanged();
+          sendResponse({
+            ok: true,
+            translations,
+            bufferCount: nextBuffer.length,
+            state: await buildUiStateSnapshot()
+          });
+          break;
+        }
+        case 'SET_LIVE_TRANSLATE_MODE': {
+          const mode = message.exportMode === 'zh-only' ? 'zh-only' : 'bilingual';
+          await setLiveTranslateSession({ exportMode: mode });
+          notifyUiStateChanged();
+          sendResponse({ ok: true, state: await buildUiStateSnapshot() });
+          break;
+        }
+        case 'CLEAR_LIVE_TRANSLATE_BUFFER': {
+          await clearLiveTranslateBuffer();
+          notifyUiStateChanged();
+          sendResponse({ ok: true, state: await buildUiStateSnapshot() });
+          break;
+        }
+        case 'EXPORT_LIVE_TRANSLATE_TXT': {
+          const res = await handleExportLiveTranslateTxt({
+            mode: message.exportMode || null
+          });
           sendResponse({ ...res, state: await buildUiStateSnapshot() });
           break;
         }

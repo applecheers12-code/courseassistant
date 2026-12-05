@@ -300,6 +300,63 @@
                 </button>
               </div>
             </section>
+
+            <section class="card" aria-labelledby="meeting-translate-heading">
+              <div class="card-header">
+                <h2 id="meeting-translate-heading">4. Live Translate (EN → 繁體中文)</h2>
+                <span id="translate-engine-badge" class="badge badge-success">$0 On-Device</span>
+              </div>
+              <p class="card-desc">
+                Translates live Zoom Web, Google Meet, or GoToMeeting English captions on-device using Chrome's <code>Translator</code> API and exports UTF-8 <code>.txt</code> locally at <code>$0</code> AI cost.
+              </p>
+
+              <div id="translate-progress-wrap" class="translate-progress-wrap hidden">
+                <progress id="translate-progress-bar" max="1" value="0"></progress>
+                <span id="translate-progress-text" class="translate-progress-text">Downloading on-device EN → 繁體中文 model (0%)...</span>
+              </div>
+
+              <div id="translate-status-bar" class="cc-watch-bar hidden">
+                <span class="cc-dot" aria-hidden="true"></span>
+                <span id="translate-status-text">Live Translating (EN → 繁體中文) — 0 lines</span>
+              </div>
+
+              <div id="translate-feed" class="translate-feed" aria-live="polite">
+                <div id="translate-committed-list" class="translate-committed-list">
+                  <p class="empty-hint">Turn CC ON in your meeting tab and click Start Live Translate.</p>
+                </div>
+                <div id="translate-interim-box" class="translate-interim hidden"></div>
+              </div>
+
+              <div class="meeting-meta-row">
+                <label for="translate-export-mode" class="field-label">.txt Export Format</label>
+                <select id="translate-export-mode" class="text-input">
+                  <option value="bilingual" selected>Bilingual (EN + 繁體中文)</option>
+                  <option value="zh-only">Traditional Chinese Only (繁體中文)</option>
+                </select>
+              </div>
+
+              <label for="translate-audio-fallback-toggle" class="checkbox-label">
+                <input type="checkbox" id="translate-audio-fallback-toggle" class="brand-check">
+                <span>Enable 20s audio-chunk fallback if captions are unavailable</span>
+              </label>
+
+              <p id="meeting-translate-feedback" class="inline-feedback hidden" role="status"></p>
+
+              <div class="button-row">
+                <button type="button" id="meeting-start-translate-btn" class="btn btn-primary">
+                  Start Live Translate
+                </button>
+                <button type="button" id="meeting-stop-translate-btn" class="btn btn-danger hidden">
+                  Stop Live Translate
+                </button>
+                <button type="button" id="meeting-export-translate-btn" class="btn btn-secondary">
+                  Export .txt
+                </button>
+                <button type="button" id="meeting-clear-translate-btn" class="btn btn-ghost btn-sm">
+                  Clear Buffer
+                </button>
+              </div>
+            </section>
           </div>
         </div>
       </div>

@@ -196,7 +196,11 @@ function pickPreferredRecordingFormat(captureMode) {
     return { mimeType: 'audio/webm', fileExt: 'webm' };
   }
 
+  // Prefer avc3 over avc1 so window resizes / fullscreen toggles mid-recording do not trigger MP4 codec errors
   const videoCandidates = [
+    { mimeType: 'video/mp4;codecs=avc3.42E01E,mp4a.40.2', fileExt: 'mp4' },
+    { mimeType: 'video/mp4;codecs=avc3,mp4a.40.2', fileExt: 'mp4' },
+    { mimeType: 'video/mp4;codecs=avc3', fileExt: 'mp4' },
     { mimeType: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', fileExt: 'mp4' },
     { mimeType: 'video/mp4;codecs=avc1,mp4a.40.2', fileExt: 'mp4' },
     { mimeType: 'video/mp4', fileExt: 'mp4' },
