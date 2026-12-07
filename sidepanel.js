@@ -61,9 +61,12 @@ const els = {
   translateStatusBar: document.getElementById('translate-status-bar'),
   translateStatusText: document.getElementById('translate-status-text'),
   translateFeed: document.getElementById('translate-feed'),
+  translateOverlayActiveBanner: document.getElementById('translate-overlay-active-banner'),
+  translateShowInlineBtn: document.getElementById('translate-show-inline-btn'),
   translateCommittedList: document.getElementById('translate-committed-list'),
   translateInterimBox: document.getElementById('translate-interim-box'),
   translateExportMode: document.getElementById('translate-export-mode'),
+  translateOverlayToggle: document.getElementById('translate-overlay-toggle'),
   translateAudioFallbackToggle: document.getElementById('translate-audio-fallback-toggle'),
   meetingStartTranslateBtn: document.getElementById('meeting-start-translate-btn'),
   meetingStopTranslateBtn: document.getElementById('meeting-stop-translate-btn'),
@@ -404,6 +407,17 @@ function renderLiveTranslateUi(state) {
   els.meetingStopTranslateBtn.classList.toggle('hidden', !isRunning);
   els.translateAudioFallbackToggle.checked = session.audioFallbackEnabled !== false;
   els.translateAudioFallbackToggle.disabled = isRunning || isStopping;
+  const hasOverlaySession = Boolean(isRunning || (buffer.length > 0 && session.overlayTabId));
+  const overlayDesired = hasOverlaySession
+    ? Boolean(session.overlayVisible)
+    : state.settings?.liveTranslateOverlayEnabled !== false;
+  if (els.translateOverlayToggle) {
+    els.translateOverlayToggle.checked = overlayDesired;
+  }
+  const collapseSidePanelFeed = Boolean(session.overlayVisible && hasOverlaySession);
+  els.translateFeed.classList.toggle('hidden', collapseSidePanelFeed);
+  els.translateOverlayActiveBanner?.classList.toggle('hidden', !collapseSidePanelFeed);
+
   if (session.exportMode && els.translateExportMode.value !== session.exportMode) {
     els.translateExportMode.value = session.exportMode;
   }
@@ -416,7 +430,7 @@ function renderLiveTranslateUi(state) {
   if (buffer.length === 0) {
     const emptyP = document.createElement('p');
     emptyP.className = 'empty-hint';
-    emptyP.textContent = 'Turn CC ON in your meeting tab and click Start Live Translate.';
+    emptyP.textContent = 'Turn CC ON in your video or meeting tab and click Start Live Translate.';
     els.translateCommittedList.appendChild(emptyP);
     els.translateInterimBox.classList.add('hidden');
   } else {
@@ -1482,6 +1496,7 @@ function wireEventListeners() {
               engine,
               exportMode: els.translateExportMode.value || 'bilingual',
               audioFallbackEnabled: Boolean(els.translateAudioFallbackToggle.checked),
+              showOverlay: els.translateOverlayToggle ? Boolean(els.translateOverlayToggle.checked) : true,
               clearPrevious: true
             },
             { timeoutMs: 15000 }
@@ -1546,6 +1561,35 @@ function wireEventListeners() {
       },
       { timeoutMs: 10000 }
     );
+    if (resp?.state) renderState(resp.state);
+  });
+
+  els.translateOverlayToggle?.addEventListener('change', async () => {
+    const visible = Boolean(els.translateOverlayToggle.checked);
+    const session = latestState?.liveTranslateSession || {};
+    const hasActiveOrMounted = Boolean(
+      session.state === 'running' || (latestState?.liveTranslateBuffer?.length > 0 && session.overlayTabId)
+    );
+    const resp = hasActiveOrMounted
+      ? await sendBg(
+          'SET_LIVE_TRANSLATE_OVERLAY_VISIBLE',
+          { visible, persistSetting: true },
+          { timeoutMs: 10000 }
+        ).catch(() => null)
+      : await sendBg(
+          'SAVE_SETTINGS',
+          { liveTranslateOverlayEnabled: visible },
+          { timeoutMs: 10000 }
+        ).catch(() => null);
+    if (resp?.state) renderState(resp.state);
+  });
+
+  els.translateShowInlineBtn?.addEventListener('click', async () => {
+    const resp = await sendBg(
+      'SET_LIVE_TRANSLATE_OVERLAY_VISIBLE',
+      { visible: false },
+      { timeoutMs: 10000 }
+    ).catch(() => null);
     if (resp?.state) renderState(resp.state);
   });
 

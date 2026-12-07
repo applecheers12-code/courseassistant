@@ -1132,6 +1132,20 @@ dialog::backdrop {
   color: var(--text-secondary);
 }
 
+.overlay-active-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background-color: var(--accent-bg);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
 .translate-feed {
   max-height: 240px;
   overflow-y: auto;

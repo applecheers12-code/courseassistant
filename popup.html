@@ -151,11 +151,11 @@
           <div class="tabpanel-body">
             <section class="card" aria-labelledby="meeting-setup-heading">
               <div class="card-header">
-                <h2 id="meeting-setup-heading">Web Meeting Target</h2>
-                <span id="meeting-platform-badge" class="badge badge-neutral">Zoom / Meet / GoTo</span>
+                <h2 id="meeting-setup-heading">Web Meeting &amp; Video Target</h2>
+                <span id="meeting-platform-badge" class="badge badge-neutral">YouTube / Zoom / Meet / GoTo</span>
               </div>
               <div class="meeting-meta-row">
-                <label for="meeting-title-input" class="field-label">Meeting Title (Google Doc Heading 1)</label>
+                <label for="meeting-title-input" class="field-label">Title (Google Doc Heading 1 / Export)</label>
                 <input
                   type="text"
                   id="meeting-title-input"
@@ -164,7 +164,7 @@
                 >
               </div>
               <p class="card-desc">
-                Auto-detects <strong>Zoom Web</strong>, <strong>Google Meet</strong>, and <strong>GoToMeeting</strong> tabs and files under the selected course Study Doc.
+                Auto-detects <strong>YouTube</strong>, <strong>Zoom Web</strong>, <strong>Google Meet</strong>, and <strong>GoToMeeting</strong> tabs and files under the selected course Study Doc.
               </p>
             </section>
 
@@ -174,7 +174,7 @@
                 <span id="translate-engine-badge" class="badge badge-accent hidden">Gemini Batch (15s)</span>
               </div>
               <p class="card-desc">
-                Translates live Zoom Web, Google Meet, or GoToMeeting English captions using Chrome's built-in <code>Translator</code> API and exports UTF-8 <code>.txt</code> locally.
+                Translates live YouTube, Zoom Web, Google Meet, or GoToMeeting English captions using Chrome's built-in <code>Translator</code> API and exports UTF-8 <code>.txt</code> locally.
               </p>
 
               <div id="translate-progress-wrap" class="translate-progress-wrap hidden">
@@ -187,9 +187,16 @@
                 <span id="translate-status-text">Live Translating (EN → 繁體中文) — 0 lines</span>
               </div>
 
+              <div id="translate-overlay-active-banner" class="overlay-active-pill hidden">
+                <span>Live subtitles are shown in the on-screen popup on your video/meeting tab.</span>
+                <button type="button" id="translate-show-inline-btn" class="btn btn-ghost btn-sm">
+                  Show in Side Panel
+                </button>
+              </div>
+
               <div id="translate-feed" class="translate-feed" aria-live="polite">
                 <div id="translate-committed-list" class="translate-committed-list">
-                  <p class="empty-hint">Turn CC ON in your meeting tab and click Start Live Translate.</p>
+                  <p class="empty-hint">Turn CC ON in your video or meeting tab and click Start Live Translate.</p>
                 </div>
                 <div id="translate-interim-box" class="translate-interim hidden"></div>
               </div>
@@ -201,6 +208,11 @@
                   <option value="zh-only">Traditional Chinese Only (繁體中文)</option>
                 </select>
               </div>
+
+              <label for="translate-overlay-toggle" class="checkbox-label">
+                <input type="checkbox" id="translate-overlay-toggle" class="brand-check" checked>
+                <span>Show on-screen popup under video / meeting</span>
+              </label>
 
               <label for="translate-audio-fallback-toggle" class="checkbox-label">
                 <input type="checkbox" id="translate-audio-fallback-toggle" class="brand-check" checked>

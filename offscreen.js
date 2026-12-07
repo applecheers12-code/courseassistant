@@ -1,8 +1,14 @@
 /**
  * MV3 Offscreen Document for Tier 2 Noise-Proof Tab Audio Capture.
- * Restricted strictly to chrome.runtime messaging + Web Audio / MediaRecorder APIs.
+ * Strictly restricted to chrome.runtime messaging, Web Audio / MediaRecorder APIs,
+ * and background on-device translation when the Side Panel is closed.
  * Always routes the tab audio stream through AudioContext.destination so playback is never muted.
  */
+
+import {
+  checkOnDeviceTranslatorAvailability,
+  createOnDeviceTranslator
+} from './lib/translator.js';
 
 let mediaStream = null;
 let audioContext = null;
@@ -883,6 +889,42 @@ async function revokeScreenRecordingBlob() {
   return { ok: true };
 }
 
+// ============================================================================
+// Offscreen On-Device Translator (used only when Side Panel is closed)
+// ============================================================================
+
+let offscreenTranslator = null;
+let offscreenTranslatorPromise = null;
+
+async function acquireOffscreenTranslator() {
+  if (offscreenTranslator) return offscreenTranslator;
+  if (offscreenTranslatorPromise) return offscreenTranslatorPromise;
+
+  offscreenTranslatorPromise = (async () => {
+    const availability = await checkOnDeviceTranslatorAvailability();
+    if (availability !== 'available') {
+      return null;
+    }
+    offscreenTranslator = await createOnDeviceTranslator();
+    return offscreenTranslator;
+  })().finally(() => {
+    offscreenTranslatorPromise = null;
+  });
+
+  return offscreenTranslatorPromise;
+}
+
+function destroyOffscreenTranslator() {
+  try {
+    offscreenTranslator?.destroy?.();
+  } catch {
+    // ignore cleanup error
+  }
+  offscreenTranslator = null;
+  offscreenTranslatorPromise = null;
+  return { ok: true };
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.target !== 'offscreen') return undefined;
 
@@ -912,12 +954,32 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       } else if (message.type === 'OFFSCREEN_STOP_LT_AUDIO') {
         const res = await stopLtAudioCapture();
         sendResponse(res);
+      } else if (message.type === 'OFFSCREEN_TRANSLATE_CHECK') {
+        const availability = await checkOnDeviceTranslatorAvailability();
+        sendResponse({ ok: true, availability, hasTranslator: Boolean(offscreenTranslator) });
+      } else if (message.type === 'OFFSCREEN_TRANSLATE_TEXT') {
+        const translator = await acquireOffscreenTranslator();
+        if (!translator) {
+          const availability = await checkOnDeviceTranslatorAvailability();
+          sendResponse({
+            ok: false,
+            unavailable: true,
+            availability,
+            error: `Offscreen Translator unavailable (${availability}).`
+          });
+          return;
+        }
+        const out = await translator.translate(String(message.text || ''));
+        sendResponse({ ok: true, zhHant: String(out || '').trim() });
+      } else if (message.type === 'OFFSCREEN_DESTROY_TRANSLATOR') {
+        sendResponse(destroyOffscreenTranslator());
       } else if (message.type === 'OFFSCREEN_STATUS') {
         sendResponse({
           ok: true,
           isRecording: mediaRecorder?.state === 'recording',
           isScreenRecording: screenRec.active,
           isLtAudioActive: ltAudio.active,
+          hasTranslator: Boolean(offscreenTranslator),
           audioContextState: audioContext?.state || 'closed',
           destinationConnected,
           chunksCount: recordedChunks.length
@@ -930,6 +992,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         await cleanupScreenCaptureStreams();
       } else if (String(message.type || '').includes('LT_AUDIO')) {
         await cleanupLtAudioResources();
+      } else if (String(message.type || '').includes('TRANSLAT')) {
+        destroyOffscreenTranslator();
       } else {
         await cleanupAudioResources();
       }

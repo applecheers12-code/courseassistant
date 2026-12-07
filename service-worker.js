@@ -34,7 +34,14 @@ import {
   transcribeAndTranslateAudioChunk,
   translateMeetingBatch
 } from './lib/gemini-api.js';
-import { formatTranslatedTxt } from './lib/translator.js';
+import {
+  createSequentialTranslationQueue,
+  formatTranslatedTxt
+} from './lib/translator.js';
+import {
+  mountLiveTranslateOverlay,
+  resolveOverlayPlatform
+} from './lib/live-translate-overlay.js';
 import {
   detectMeetingPlatform,
   startMeetingCaptionWatcher,
@@ -69,6 +76,7 @@ import {
   getScreenRecordingSession,
   getTabOverrides,
   getTestMode,
+  saveLiveTranslateOverlayPrefs,
   saveLocalSettings,
   setBanner,
   setLiveTranslateSession,
@@ -527,6 +535,10 @@ async function closeOffscreenIfOpen({ force = false } = {}) {
       screenSession.state === 'stopping' ||
       activeScreenDownloadId !== null ||
       liveTranslateAudioStreamActive ||
+      (offscreenTranslatorActive &&
+        ltSession.state === 'running' &&
+        ltSession.overlayVisible &&
+        activeSidePanelPorts.size === 0) ||
       (ltSession.state === 'running' && ltSession.sourceMode === 'audio-fallback')
     ) {
       return;
@@ -1706,6 +1718,10 @@ let liveTranslateProbeTimer = null;
 let liveTranslateAudioStreamActive = false;
 let liveTranslateRateLimitUntil = 0;
 let lastInterimSessionWriteAt = 0;
+let offscreenTranslatorActive = false;
+let offscreenTranslatorBlocked = false;
+let topFrameTranslatorBlocked = false;
+const bgQueuedIds = new Set();
 const activeSidePanelPorts = new Set();
 
 const CC_PROBE_UNAVAILABLE_MS = 5000;
@@ -1769,6 +1785,172 @@ async function executeCaptionScriptOnTab(
 
   const injections = await run(false, timeoutMs);
   return { injections, usedAllFrames: false };
+}
+
+async function ensureOverlayMountedOnTab(tabId, { visible = true } = {}) {
+  if (!tabId || !chrome.scripting?.executeScript) return false;
+  try {
+    const [tab, session, buffer, settings] = await Promise.all([
+      chrome.tabs.get(tabId).catch(() => null),
+      getLiveTranslateSession(),
+      getLiveTranslateBuffer(),
+      getLocalSettings()
+    ]);
+    if (!tab?.url || !/^https?:/i.test(tab.url)) return false;
+
+    const platformKey = resolveOverlayPlatform(tab.url);
+    const prefs = settings.liveTranslateOverlayPrefs?.[platformKey] || {};
+    await withTimeout(
+      chrome.scripting.executeScript({
+        target: { tabId, allFrames: false },
+        func: mountLiveTranslateOverlay,
+        args: [{ platformKey, visible, session, buffer, prefs }]
+      }),
+      5000,
+      'Overlay injection timed out.'
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function pushOverlayStateToTab(explicitTabId = null) {
+  if (typeof chrome?.tabs?.sendMessage !== 'function') return;
+  try {
+    const [session, buffer] = await Promise.all([
+      getLiveTranslateSession(),
+      getLiveTranslateBuffer()
+    ]);
+    const targetTabId = explicitTabId || session.overlayTabId || session.tabId;
+    if (!targetTabId) return;
+    await chrome.tabs
+      .sendMessage(targetTabId, {
+        type: 'LIVE_TRANSLATE_OVERLAY_STATE',
+        session,
+        buffer,
+        visible: Boolean(session.overlayVisible)
+      })
+      .catch(() => {});
+  } catch {
+    // ignore overlay message errors
+  }
+}
+
+async function pushOverlayInterimToTab({ speaker = '', en = '' } = {}) {
+  if (typeof chrome?.tabs?.sendMessage !== 'function') return;
+  try {
+    const session = await getLiveTranslateSession();
+    const targetTabId = session.overlayTabId || session.tabId;
+    if (!session.overlayVisible || !targetTabId) return;
+    await chrome.tabs
+      .sendMessage(targetTabId, {
+        type: 'LIVE_TRANSLATE_OVERLAY_INTERIM',
+        speaker,
+        en
+      })
+      .catch(() => {});
+  } catch {
+    // ignore interim overlay push errors
+  }
+}
+
+async function translateSingleLineInBackground(text) {
+  const ltSession = await getLiveTranslateSession();
+
+  // Tier A: Offscreen on-device Translator (only when already 'available')
+  if (!offscreenTranslatorBlocked) {
+    try {
+      await ensureOffscreenDocument();
+      const resp = await chrome.runtime.sendMessage({
+        target: 'offscreen',
+        type: 'OFFSCREEN_TRANSLATE_TEXT',
+        text
+      });
+      if (resp?.ok && resp.zhHant) {
+        offscreenTranslatorActive = true;
+        return resp.zhHant;
+      }
+      if (resp?.unavailable || /gesture|notallowed|unavailable/i.test(resp?.error || '')) {
+        offscreenTranslatorBlocked = true;
+      }
+    } catch (err) {
+      if (/gesture|notallowed|unavailable/i.test(err?.message || '')) {
+        offscreenTranslatorBlocked = true;
+      }
+    }
+  }
+
+  // Tier B: Top-frame tab self.Translator fallback
+  const targetTabId = ltSession.overlayTabId || ltSession.tabId;
+  if (!topFrameTranslatorBlocked && targetTabId && typeof chrome?.tabs?.sendMessage === 'function') {
+    try {
+      const tabResp = await chrome.tabs.sendMessage(targetTabId, {
+        type: 'LIVE_TRANSLATE_OVERLAY_TRANSLATE',
+        text
+      });
+      if (tabResp?.ok && tabResp.zhHant) {
+        return tabResp.zhHant;
+      }
+      if (tabResp?.unavailable || /gesture|notallowed|unavailable/i.test(tabResp?.error || '')) {
+        topFrameTranslatorBlocked = true;
+      }
+    } catch {
+      // Tab frame unavailable or doesn't expose Translator; continue to Gemini Batch
+    }
+  }
+
+  return null;
+}
+
+const backgroundTranslatorQueue = createSequentialTranslationQueue(translateSingleLineInBackground);
+
+async function drainBackgroundLiveTranslateQueue({ forceBatchEvenIfPanelOpen = false } = {}) {
+  if (!forceBatchEvenIfPanelOpen && activeSidePanelPorts.size > 0) return;
+
+  const buffer = await getLiveTranslateBuffer();
+  const pending = buffer.filter((item) => item?.id && item?.en && !item.zhHant);
+  if (pending.length === 0) return;
+
+  const fallbackBatch = [];
+  for (const item of pending) {
+    if (bgQueuedIds.has(item.id)) continue;
+    bgQueuedIds.add(item.id);
+    backgroundTranslatorQueue.enqueue(item.id, async (translateFn) => {
+      try {
+        const zh = await translateFn(item.en);
+        if (zh) {
+          await updateLiveTranslateEntries({ [item.id]: zh });
+          await pushOverlayStateToTab();
+          notifyUiStateChanged();
+          return;
+        }
+        fallbackBatch.push({ id: item.id, en: item.en });
+      } catch {
+        fallbackBatch.push({ id: item.id, en: item.en });
+      } finally {
+        bgQueuedIds.delete(item.id);
+      }
+    });
+  }
+
+  await backgroundTranslatorQueue.waitForIdle();
+
+  if (fallbackBatch.length > 0) {
+    try {
+      for (let i = 0; i < fallbackBatch.length; i += 12) {
+        const slice = fallbackBatch.slice(i, i + 12);
+        const map = await translateMeetingBatch(slice);
+        if (map && Object.keys(map).length > 0) {
+          await updateLiveTranslateEntries(map);
+        }
+      }
+      await pushOverlayStateToTab();
+      notifyUiStateChanged();
+    } catch {
+      // Leave remaining lines untranslated cleanly if offline or unkeyed
+    }
+  }
 }
 
 function stopLiveTranslateAudioFallbackLoop() {
@@ -2073,7 +2255,11 @@ async function runSingleLiveTranslateAudioChunk() {
         zhHant: line.zhHant
       });
     }
+    await pushOverlayStateToTab();
     notifyUiStateChanged();
+    if (activeSidePanelPorts.size === 0) {
+      drainBackgroundLiveTranslateQueue().catch(() => {});
+    }
   } catch (err) {
     if (err instanceof GeminiFallbackError) {
       if (err.code === 'HTTP_429') {
@@ -2103,24 +2289,33 @@ async function handleStartLiveTranslate({
   engine = 'on-device',
   exportMode = 'bilingual',
   audioFallbackEnabled = true,
-  clearPrevious = true
+  clearPrevious = true,
+  showOverlay = undefined
 } = {}) {
   const current = await getLiveTranslateSession();
   if (current.state === 'running' || current.state === 'stopping') {
     return { ok: false, error: `Live Translate is already ${current.state}.` };
   }
 
-  const course = await resolveActiveCourse();
+  const [course, localSettings] = await Promise.all([
+    resolveActiveCourse(),
+    getLocalSettings()
+  ]);
   if (!course) {
     return { ok: false, error: 'Select or create a course before starting Live Translate.' };
   }
+
+  const shouldShowOverlay =
+    typeof showOverlay === 'boolean'
+      ? showOverlay
+      : localSettings.liveTranslateOverlayEnabled !== false;
 
   const tab = targetTabId
     ? (await chrome.tabs.get(targetTabId).catch(() => null)) || (await getCurrentActiveTab())
     : await getCurrentActiveTab();
 
   if (!tab?.id || !tab.url || !/^https?:/i.test(tab.url)) {
-    const errMsg = 'Switch to your Zoom Web, Google Meet, or GoToMeeting tab before starting Live Translate.';
+    const errMsg = 'Switch to your YouTube, Zoom Web, Google Meet, or GoToMeeting tab before starting Live Translate.';
     await appendActivityLog('warning', errMsg, course.name);
     notifyUiStateChanged();
     return { ok: false, error: errMsg };
@@ -2161,6 +2356,8 @@ async function handleStartLiveTranslate({
         : 'cc-active';
 
     clearLiveTranslateProbeTimer();
+    offscreenTranslatorBlocked = false;
+    topFrameTranslatorBlocked = false;
     await stopLiveTranslateAudioStream({ closeOffscreen: true });
     liveTranslateRateLimitUntil = 0;
 
@@ -2180,8 +2377,14 @@ async function handleStartLiveTranslate({
       silentChunksSkipped: 0,
       audioChunksSent: 0,
       fallbackNotice: null,
-      injectedAllFrames: usedAllFrames
+      injectedAllFrames: usedAllFrames,
+      overlayVisible: Boolean(shouldShowOverlay),
+      overlayTabId: shouldShowOverlay ? tab.id : null
     });
+
+    if (shouldShowOverlay) {
+      await ensureOverlayMountedOnTab(tab.id, { visible: true });
+    }
 
     await refreshExtensionBadge();
 
@@ -2216,7 +2419,13 @@ async function handleStartLiveTranslate({
 async function handleStopLiveTranslate({ reason = 'user' } = {}) {
   const session = await getLiveTranslateSession();
   clearLiveTranslateProbeTimer();
+  offscreenTranslatorActive = false;
+  await chrome.runtime
+    .sendMessage({ target: 'offscreen', type: 'OFFSCREEN_DESTROY_TRANSLATOR' })
+    .catch(() => {});
   await stopLiveTranslateAudioStream({ closeOffscreen: true });
+
+  const preservedOverlayTabId = session.overlayVisible ? (session.overlayTabId || session.tabId || null) : null;
 
   if (session.state !== 'running') {
     await setLiveTranslateSession({
@@ -2226,13 +2435,17 @@ async function handleStopLiveTranslate({ reason = 'user' } = {}) {
       sourceMode: 'idle',
       ccStatus: null,
       fallbackNotice: null,
-      injectedAllFrames: false
+      injectedAllFrames: false,
+      overlayVisible: Boolean(session.overlayVisible && preservedOverlayTabId),
+      overlayTabId: preservedOverlayTabId
     });
+    await pushOverlayStateToTab(preservedOverlayTabId);
     await refreshExtensionBadge();
     return { ok: true, bufferCount: (await getLiveTranslateBuffer()).length };
   }
 
   await setLiveTranslateSession({ state: 'stopping' });
+  await pushOverlayStateToTab(preservedOverlayTabId);
   notifyUiStateChanged();
 
   if (session.tabId) {
@@ -2276,8 +2489,11 @@ async function handleStopLiveTranslate({ reason = 'user' } = {}) {
     sourceMode: 'idle',
     ccStatus: null,
     fallbackNotice: null,
-    injectedAllFrames: false
+    injectedAllFrames: false,
+    overlayVisible: Boolean(session.overlayVisible && preservedOverlayTabId),
+    overlayTabId: preservedOverlayTabId
   });
+  await pushOverlayStateToTab(preservedOverlayTabId);
   await refreshExtensionBadge();
 
   const buffer = await getLiveTranslateBuffer();
@@ -2294,6 +2510,11 @@ async function handleStopLiveTranslate({ reason = 'user' } = {}) {
 }
 
 async function handleExportLiveTranslateTxt({ mode = null } = {}) {
+  const initialBuffer = await getLiveTranslateBuffer();
+  if (initialBuffer.some((it) => it?.en && !it.zhHant) && activeSidePanelPorts.size === 0) {
+    await drainBackgroundLiveTranslateQueue({ forceBatchEvenIfPanelOpen: true });
+  }
+
   const [buffer, session, course] = await Promise.all([
     getLiveTranslateBuffer(),
     getLiveTranslateSession(),
@@ -2750,7 +2971,8 @@ async function buildUiStateSnapshot() {
         : '',
       forceDriveOcrMode: settings.forceDriveOcrMode,
       autoRouteDownloads: settings.autoRouteDownloads,
-      activeCourseId: activeCourse?.id || null
+      activeCourseId: activeCourse?.id || null,
+      liveTranslateOverlayEnabled: settings.liveTranslateOverlayEnabled !== false
     },
     oauthProfile,
     oauthClientConfigured: isOAuthClientConfigured(),
@@ -2819,11 +3041,21 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
   }
 });
 
-chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (changeInfo.status === 'complete' || changeInfo.url) {
     if (tab?.active) {
       await syncCourseForTab(tab);
       notifyUiStateChanged();
+    }
+    if (changeInfo.status === 'complete' && tabId) {
+      try {
+        const ltSession = await getLiveTranslateSession();
+        if (ltSession.state === 'running' && ltSession.tabId === tabId && ltSession.overlayVisible) {
+          await ensureOverlayMountedOnTab(tabId, { visible: true });
+        }
+      } catch {
+        // ignore overlay remount error
+      }
     }
   }
 });
@@ -2833,6 +3065,9 @@ chrome.tabs.onRemoved.addListener(async (closedTabId) => {
     const ltSession = await getLiveTranslateSession();
     if (ltSession.state === 'running' && ltSession.tabId === closedTabId) {
       await handleStopLiveTranslate({ reason: 'tab-closed' });
+    } else if (ltSession.overlayTabId === closedTabId) {
+      await setLiveTranslateSession({ overlayVisible: false, overlayTabId: null });
+      notifyUiStateChanged();
     }
   } catch {
     // ignore tab close cleanup errors
@@ -2848,7 +3083,12 @@ chrome.runtime.onConnect.addListener((port) => {
       (async () => {
         const ltSession = await getLiveTranslateSession();
         if (ltSession.state === 'running' || liveTranslateAudioStreamActive) {
-          await handleStopLiveTranslate({ reason: 'sidepanel-closed' });
+          if (ltSession.overlayVisible) {
+            // Keep running seamlessly behind the closed Side Panel and drain in background
+            await drainBackgroundLiveTranslateQueue();
+          } else {
+            await handleStopLiveTranslate({ reason: 'sidepanel-closed' });
+          }
         }
       })().catch(() => {});
     }
@@ -3012,6 +3252,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           if (typeof message.autoRouteDownloads === 'boolean') {
             patch.autoRouteDownloads = message.autoRouteDownloads;
           }
+          if (typeof message.liveTranslateOverlayEnabled === 'boolean') {
+            patch.liveTranslateOverlayEnabled = message.liveTranslateOverlayEnabled;
+          }
           await saveLocalSettings(patch);
           await appendActivityLog('info', 'Updated extension settings.');
           notifyUiStateChanged();
@@ -3104,7 +3347,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             engine: message.engine || 'on-device',
             exportMode: message.exportMode || 'bilingual',
             audioFallbackEnabled: message.audioFallbackEnabled !== false,
-            clearPrevious: message.clearPrevious !== false
+            clearPrevious: message.clearPrevious !== false,
+            showOverlay: typeof message.showOverlay === 'boolean' ? message.showOverlay : undefined
           });
           sendResponse({ ...res, state: await buildUiStateSnapshot() });
           break;
@@ -3130,6 +3374,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
               fallbackNotice: 'Tab audio stream ended — still watching for captions.'
             });
             await refreshExtensionBadge();
+            await pushOverlayStateToTab();
             notifyUiStateChanged();
           }
           sendResponse({ ok: true });
@@ -3137,6 +3382,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }
         case 'MEETING_TRANSLATE_INTERIM': {
           await markLiveTranslateCaptionsDetected({ forceWrite: false });
+          await pushOverlayInterimToTab({
+            speaker: message.speaker || '',
+            en: message.en || ''
+          });
           sendResponse({ ok: true });
           break;
         }
@@ -3152,12 +3401,17 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             zhHant: entry.zhHant || ''
           });
           await markLiveTranslateCaptionsDetected({ forceWrite: true });
+          await pushOverlayStateToTab();
           notifyUiStateChanged();
+          if (!entry.zhHant && activeSidePanelPorts.size === 0) {
+            drainBackgroundLiveTranslateQueue().catch(() => {});
+          }
           sendResponse({ ok: true, count: nextBuffer.length });
           break;
         }
         case 'SAVE_LIVE_TRANSLATIONS': {
           const nextBuffer = await updateLiveTranslateEntries(message.translations || {});
+          await pushOverlayStateToTab();
           notifyUiStateChanged();
           sendResponse({ ok: true, bufferCount: nextBuffer.length, state: await buildUiStateSnapshot() });
           break;
@@ -3165,6 +3419,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         case 'TRANSLATE_BATCH_GEMINI': {
           const translations = await translateMeetingBatch(message.items || []);
           const nextBuffer = await updateLiveTranslateEntries(translations);
+          await pushOverlayStateToTab();
           notifyUiStateChanged();
           sendResponse({
             ok: true,
@@ -3177,12 +3432,54 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         case 'SET_LIVE_TRANSLATE_MODE': {
           const mode = message.exportMode === 'zh-only' ? 'zh-only' : 'bilingual';
           await setLiveTranslateSession({ exportMode: mode });
+          await pushOverlayStateToTab();
           notifyUiStateChanged();
           sendResponse({ ok: true, state: await buildUiStateSnapshot() });
           break;
         }
+        case 'SET_LIVE_TRANSLATE_OVERLAY_VISIBLE': {
+          const visible = Boolean(message.visible);
+          const session = await getLiveTranslateSession();
+          let targetTabId = session.overlayTabId || session.tabId || null;
+          if (!targetTabId && visible) {
+            const activeTab = await getCurrentActiveTab();
+            targetTabId = activeTab?.id || null;
+          }
+          await setLiveTranslateSession({
+            overlayVisible: visible,
+            overlayTabId: targetTabId
+          });
+          if (message.persistSetting) {
+            await saveLocalSettings({ liveTranslateOverlayEnabled: visible });
+          }
+          if (targetTabId) {
+            if (visible) {
+              const mounted = await ensureOverlayMountedOnTab(targetTabId, { visible: true });
+              if (!mounted) {
+                await setLiveTranslateSession({ overlayVisible: false });
+              }
+            } else if (typeof chrome?.tabs?.sendMessage === 'function') {
+              await chrome.tabs
+                .sendMessage(targetTabId, {
+                  type: 'LIVE_TRANSLATE_OVERLAY_SET_VISIBLE',
+                  visible: false
+                })
+                .catch(() => {});
+            }
+          }
+          await pushOverlayStateToTab(targetTabId);
+          notifyUiStateChanged();
+          sendResponse({ ok: true, state: await buildUiStateSnapshot() });
+          break;
+        }
+        case 'SAVE_OVERLAY_PREFS': {
+          await saveLiveTranslateOverlayPrefs(message.platformKey || 'generic', message.patch || {});
+          sendResponse({ ok: true });
+          break;
+        }
         case 'CLEAR_LIVE_TRANSLATE_BUFFER': {
           await clearLiveTranslateBuffer();
+          await pushOverlayStateToTab();
           notifyUiStateChanged();
           sendResponse({ ok: true, state: await buildUiStateSnapshot() });
           break;
