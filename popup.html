@@ -55,43 +55,6 @@
   </header>
 
   <main class="app-main">
-    <section class="banners-stack" aria-live="polite" aria-label="Alerts and Fallbacks">
-      <div id="banner-caption-fallback" class="alert alert-warning hidden" role="alert">
-        <div class="alert-body">
-          <strong>Captions Unavailable — Tier 2 Ready</strong>
-          <p id="banner-caption-reason">No caption track was detected on this video.</p>
-        </div>
-        <div class="alert-actions">
-          <button type="button" id="switch-tab-audio-btn" class="btn btn-warning btn-sm">
-            Switch to Noise-Proof Tab Audio Capture
-          </button>
-          <button type="button" id="dismiss-caption-banner-btn" class="btn btn-ghost btn-sm">Dismiss</button>
-        </div>
-      </div>
-
-      <div id="banner-tab-invocation" class="alert alert-info hidden" role="alert">
-        <div class="alert-body">
-          <strong id="banner-tab-invocation-title">One-Time Tab Activation Needed</strong>
-          <p id="banner-tab-invocation-msg"></p>
-        </div>
-        <div class="alert-actions">
-          <button type="button" id="dismiss-invocation-banner-btn" class="btn btn-ghost btn-sm">Dismiss</button>
-        </div>
-      </div>
-
-      <div id="banner-rate-limit" class="alert alert-accent hidden" role="alert">
-        <div class="alert-body">
-          <strong>Google Drive OCR Fallback Active</strong>
-          <p id="banner-rate-limit-msg">
-            Gemini Free Tier limit reached — switched automatically to Google Drive OCR + Direct Image Save.
-          </p>
-        </div>
-        <div class="alert-actions">
-          <button type="button" id="dismiss-ratelimit-banner-btn" class="btn btn-ghost btn-sm">Dismiss</button>
-        </div>
-      </div>
-    </section>
-
     <div class="tabs-shell">
       <div class="tablist" focusgroup="tablist nomemory" aria-label="Companion modes">
         <button type="button" id="tab-course" class="tab-btn" aria-selected="true" focusgroupstart>
@@ -152,10 +115,6 @@
         <input type="checkbox" id="auto-folder-toggle" class="brand-check">
         <span>Route downloads to <code>Courses/&lt;Course Name&gt;/</code></span>
       </label>
-
-      <div id="download-prompt-banner" class="alert alert-info hidden" role="status">
-        <p id="download-prompt-text"></p>
-      </div>
 
       <ul id="downloads-list" class="downloads-list" aria-label="Routed course downloads">
         <li class="empty-hint">No routed downloads yet for this session.</li>
@@ -244,11 +203,9 @@
               </div>
 
               <label for="translate-audio-fallback-toggle" class="checkbox-label">
-                <input type="checkbox" id="translate-audio-fallback-toggle" class="brand-check">
-                <span>Enable 20s audio-chunk fallback if captions are unavailable</span>
+                <input type="checkbox" id="translate-audio-fallback-toggle" class="brand-check" checked>
+                <span>Auto-fallback to 18s audio chunks (API) if captions are unavailable</span>
               </label>
-
-              <p id="meeting-translate-feedback" class="inline-feedback hidden" role="status"></p>
 
               <div class="button-row">
                 <button type="button" id="meeting-start-translate-btn" class="btn btn-primary">
@@ -281,7 +238,6 @@
                 <span class="rec-dot" aria-hidden="true"></span>
                 <span id="meeting-audio-timer-text">Recording Meeting Audio (No Mic) — 00:00</span>
               </div>
-              <p id="meeting-audio-feedback" class="inline-feedback hidden" role="status"></p>
               <div class="button-row">
                 <button type="button" id="meeting-start-audio-btn" class="btn btn-primary">
                   Start Meeting Audio
@@ -323,7 +279,6 @@
                 <span class="rec-dot" aria-hidden="true"></span>
                 <span id="screen-rec-timer-text">Recording Screen Locally — 00:00</span>
               </div>
-              <p id="meeting-screen-feedback" class="inline-feedback hidden" role="status"></p>
               <div class="button-row">
                 <button type="button" id="meeting-start-screen-btn" class="btn btn-primary">
                   Start Screen Recording
@@ -389,6 +344,21 @@
         <button type="submit" value="create" class="btn btn-primary">Create Course</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- Unified Dismissible Notice Popup -->
+  <dialog id="notice-dialog" class="notice-dialog" aria-labelledby="notice-dialog-title" closedby="any">
+    <div id="notice-dialog-card" class="notice-dialog-card notice-info">
+      <div class="notice-dialog-header">
+        <h2 id="notice-dialog-title" class="notice-dialog-title">Notice</h2>
+        <button type="button" id="notice-dialog-x-btn" class="btn btn-ghost btn-sm notice-close-x" aria-label="Close notice">✕</button>
+      </div>
+      <p id="notice-dialog-message" class="notice-dialog-message"></p>
+      <div class="notice-dialog-actions">
+        <button type="button" id="notice-dialog-action-btn" class="btn btn-warning btn-sm hidden"></button>
+        <button type="button" id="notice-dialog-close-btn" class="btn btn-primary btn-sm" autofocus>Close</button>
+      </div>
+    </div>
   </dialog>
 
   <!-- Settings Navigation Drawer -->

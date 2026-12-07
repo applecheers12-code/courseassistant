@@ -20,19 +20,13 @@ const els = {
   settingsDrawer: document.getElementById('settings-drawer'),
   settingsCloseBtn: document.getElementById('settings-close'),
 
-  bannerCaptionFallback: document.getElementById('banner-caption-fallback'),
-  bannerCaptionReason: document.getElementById('banner-caption-reason'),
-  switchTabAudioBtn: document.getElementById('switch-tab-audio-btn'),
-  dismissCaptionBannerBtn: document.getElementById('dismiss-caption-banner-btn'),
-
-  bannerTabInvocation: document.getElementById('banner-tab-invocation'),
-  bannerTabInvocationTitle: document.getElementById('banner-tab-invocation-title'),
-  bannerTabInvocationMsg: document.getElementById('banner-tab-invocation-msg'),
-  dismissInvocationBannerBtn: document.getElementById('dismiss-invocation-banner-btn'),
-
-  bannerRateLimit: document.getElementById('banner-rate-limit'),
-  bannerRateLimitMsg: document.getElementById('banner-rate-limit-msg'),
-  dismissRateLimitBannerBtn: document.getElementById('dismiss-ratelimit-banner-btn'),
+  noticeDialog: document.getElementById('notice-dialog'),
+  noticeDialogCard: document.getElementById('notice-dialog-card'),
+  noticeDialogTitle: document.getElementById('notice-dialog-title'),
+  noticeDialogMessage: document.getElementById('notice-dialog-message'),
+  noticeDialogXBtn: document.getElementById('notice-dialog-x-btn'),
+  noticeDialogCloseBtn: document.getElementById('notice-dialog-close-btn'),
+  noticeDialogActionBtn: document.getElementById('notice-dialog-action-btn'),
 
   recordingStatusBox: document.getElementById('recording-status-box'),
   recordingTimerText: document.getElementById('recording-timer-text'),
@@ -49,7 +43,6 @@ const els = {
   meetingTitleInput: document.getElementById('meeting-title-input'),
   meetingAudioStatusBox: document.getElementById('meeting-audio-status-box'),
   meetingAudioTimerText: document.getElementById('meeting-audio-timer-text'),
-  meetingAudioFeedback: document.getElementById('meeting-audio-feedback'),
   meetingStartAudioBtn: document.getElementById('meeting-start-audio-btn'),
   meetingStopAudioBtn: document.getElementById('meeting-stop-audio-btn'),
 
@@ -58,7 +51,6 @@ const els = {
   screenAiSummaryToggle: document.getElementById('screen-ai-summary-toggle'),
   screenRecStatusBox: document.getElementById('screen-rec-status-box'),
   screenRecTimerText: document.getElementById('screen-rec-timer-text'),
-  meetingScreenFeedback: document.getElementById('meeting-screen-feedback'),
   meetingStartScreenBtn: document.getElementById('meeting-start-screen-btn'),
   meetingStopScreenBtn: document.getElementById('meeting-stop-screen-btn'),
 
@@ -73,7 +65,6 @@ const els = {
   translateInterimBox: document.getElementById('translate-interim-box'),
   translateExportMode: document.getElementById('translate-export-mode'),
   translateAudioFallbackToggle: document.getElementById('translate-audio-fallback-toggle'),
-  meetingTranslateFeedback: document.getElementById('meeting-translate-feedback'),
   meetingStartTranslateBtn: document.getElementById('meeting-start-translate-btn'),
   meetingStopTranslateBtn: document.getElementById('meeting-stop-translate-btn'),
   meetingExportTranslateBtn: document.getElementById('meeting-export-translate-btn'),
@@ -83,8 +74,6 @@ const els = {
   forceOcrPill: document.getElementById('force-ocr-pill'),
 
   autoFolderToggle: document.getElementById('auto-folder-toggle'),
-  downloadPromptBanner: document.getElementById('download-prompt-banner'),
-  downloadPromptText: document.getElementById('download-prompt-text'),
   downloadsList: document.getElementById('downloads-list'),
   materialsDropzone: document.getElementById('materials-dropzone'),
   materialsFileInput: document.getElementById('materials-file-input'),
@@ -130,22 +119,101 @@ let onDeviceTranslatorPromise = null;
 let geminiBatchInterval = null;
 let translatorFallbackMode = null; // 'on-device' | 'gemini-batch' | null
 const queuedTranslationIds = new Set();
+const seenBannerSignatures = new Map();
+const noticeQueue = [];
+let activeNotice = null;
+let suppressDismissOnClose = false;
+let lastShownFallbackNotice = '';
 
 /**
  * Reuse one on-device Chrome Translator per panel lifetime so concurrent renders
  * never exceed Chrome's translation service count limit.
  */
-async function acquireOnDeviceTranslator({ onProgress, allowDownload = false } = {}) {
+async function acquireOnDeviceTranslator({
+  onProgress,
+  onAvailability,
+  allowDownload = false,
+  availableTimeoutMs = 8000
+} = {}) {
   if (onDeviceTranslator) return onDeviceTranslator;
   if (onDeviceTranslatorPromise) return onDeviceTranslatorPromise;
 
   onDeviceTranslatorPromise = (async () => {
     const avail = await checkOnDeviceTranslatorAvailability();
+    if (typeof onAvailability === 'function') {
+      onAvailability(avail);
+    }
     const canCreate = allowDownload
       ? (avail === 'available' || avail === 'downloadable' || avail === 'downloading')
       : avail === 'available';
     if (!canCreate) return null;
-    onDeviceTranslator = await createOnDeviceTranslator({ onProgress });
+
+    const shouldTimeout = avail === 'available' && availableTimeoutMs > 0;
+    const controller = shouldTimeout && typeof AbortController === 'function' ? new AbortController() : null;
+    let timedOut = false;
+    const createPromise = createOnDeviceTranslator({
+      onProgress,
+      signal: controller?.signal
+    });
+
+    if (shouldTimeout) {
+      createPromise.then(
+        (lateInstance) => {
+          if (timedOut) {
+            try {
+              lateInstance?.destroy?.();
+            } catch {
+              // ignore late cleanup errors
+            }
+          }
+        },
+        () => {
+          // handled by race or safely ignored after timeout
+        }
+      );
+    }
+
+    let timerId = null;
+    let instance = null;
+    try {
+      if (shouldTimeout) {
+        instance = await Promise.race([
+          createPromise,
+          new Promise((_, reject) => {
+            timerId = setTimeout(() => {
+              timedOut = true;
+              try {
+                controller?.abort();
+              } catch {
+                // ignore abort errors
+              }
+              reject(
+                new Error(
+                  `On-device Translator initialization timed out after ${Math.round(availableTimeoutMs / 1000)}s.`
+                )
+              );
+            }, availableTimeoutMs);
+          })
+        ]);
+      } else {
+        instance = await createPromise;
+      }
+    } finally {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+    }
+
+    if (timedOut) {
+      try {
+        instance?.destroy?.();
+      } catch {
+        // ignore cleanup errors
+      }
+      return null;
+    }
+
+    onDeviceTranslator = instance;
     return onDeviceTranslator;
   })().finally(() => {
     onDeviceTranslatorPromise = null;
@@ -154,20 +222,62 @@ async function acquireOnDeviceTranslator({ onProgress, allowDownload = false } =
   return onDeviceTranslatorPromise;
 }
 
+function setButtonDisabledRespectingProcessing(button, disabled) {
+  if (!button) return;
+  button.disabled = button.classList.contains('is-processing') ? true : Boolean(disabled);
+}
+
+function syncStatefulButtonsDisabled(state) {
+  if (!state) return;
+  const recState = state.recordingSession?.state || 'idle';
+  const recMode = state.recordingSession?.mode || 'lecture';
+  const isLectureRec = recState === 'recording' && recMode !== 'meeting';
+  const isMeetingRec = recState === 'recording' && recMode === 'meeting';
+  const isRecBusy = recState === 'starting' || recState === 'stopping' || recState === 'recording';
+
+  setButtonDisabledRespectingProcessing(els.recordTranscriptBtn, isRecBusy);
+  setButtonDisabledRespectingProcessing(els.stopAudioBtn, !isLectureRec || recState === 'stopping');
+  setButtonDisabledRespectingProcessing(els.meetingStartAudioBtn, isRecBusy);
+  setButtonDisabledRespectingProcessing(els.meetingStopAudioBtn, !isMeetingRec || recState === 'stopping');
+
+  const screenState = state.screenRecordingSession?.state || 'idle';
+  const isScreenRec = screenState === 'recording';
+  const isScreenBusy = screenState === 'picking' || screenState === 'stopping';
+
+  setButtonDisabledRespectingProcessing(els.meetingStartScreenBtn, isScreenBusy);
+  setButtonDisabledRespectingProcessing(els.meetingStopScreenBtn, !isScreenRec || screenState === 'stopping');
+
+  const ltState = state.liveTranslateSession?.state || 'idle';
+  const isLtRunning = ltState === 'running';
+  const isLtStopping = ltState === 'stopping';
+  const ltBuffer = Array.isArray(state.liveTranslateBuffer) ? state.liveTranslateBuffer : [];
+
+  setButtonDisabledRespectingProcessing(els.meetingStartTranslateBtn, isLtStopping);
+  setButtonDisabledRespectingProcessing(els.meetingStopTranslateBtn, !isLtRunning || isLtStopping);
+  setButtonDisabledRespectingProcessing(els.meetingExportTranslateBtn, ltBuffer.length === 0);
+  setButtonDisabledRespectingProcessing(els.meetingClearTranslateBtn, ltBuffer.length === 0 || isLtRunning);
+}
+
 async function withProcessing(button, asyncFn, { label = 'Processing...' } = {}) {
-  if (!button) return asyncFn();
+  if (!button) return asyncFn({ setLabel() {} });
   const prevLabel = button.textContent;
   const prevDisabled = button.disabled;
   button.classList.add('is-processing');
   button.disabled = true;
   button.textContent = label;
+  const setLabel = (nextLabel) => {
+    if (button.classList.contains('is-processing') && typeof nextLabel === 'string') {
+      button.textContent = nextLabel;
+    }
+  };
   try {
-    return await asyncFn();
+    return await asyncFn({ setLabel });
   } finally {
     button.classList.remove('is-processing');
     button.textContent = prevLabel;
-    if (!prevDisabled && !button.classList.contains('hidden')) {
-      button.disabled = false;
+    button.disabled = prevDisabled;
+    if (latestState) {
+      syncStatefulButtonsDisabled(latestState);
     }
   }
 }
@@ -231,9 +341,19 @@ function renderLiveTranslateUi(state) {
   const buffer = Array.isArray(state.liveTranslateBuffer) ? state.liveTranslateBuffer : [];
   const isRunning = session.state === 'running';
   const isStopping = session.state === 'stopping';
+  const sourceMode = session.sourceMode || 'idle';
+  const isAudioFallback = isRunning && sourceMode === 'audio-fallback';
 
-  // Engine badge (shown only on Gemini batch fallback; on-device requires no badge)
-  if (session.engine === 'gemini-batch' || translatorFallbackMode === 'gemini-batch') {
+  if (isAudioFallback) {
+    els.translateEngineBadge.textContent = 'Audio Fallback (API)';
+    els.translateEngineBadge.className = 'badge badge-warning';
+  } else if (isRunning && sourceMode === 'audio-paused-conflict') {
+    els.translateEngineBadge.textContent = 'Audio Paused';
+    els.translateEngineBadge.className = 'badge badge-neutral';
+  } else if (isRunning && sourceMode === 'audio-needs-invocation') {
+    els.translateEngineBadge.textContent = 'Tab Click Needed';
+    els.translateEngineBadge.className = 'badge badge-warning';
+  } else if (session.engine === 'gemini-batch' || translatorFallbackMode === 'gemini-batch') {
     els.translateEngineBadge.textContent = 'Gemini Batch (15s)';
     els.translateEngineBadge.className = 'badge badge-accent';
   } else {
@@ -241,18 +361,54 @@ function renderLiveTranslateUi(state) {
   }
 
   els.translateStatusBar.classList.toggle('hidden', !isRunning);
-  els.translateStatusText.textContent = `Live Translating (EN → 繁體中文) — ${buffer.length} line${buffer.length === 1 ? '' : 's'}`;
+  els.translateStatusBar.classList.toggle('is-api-fallback', isAudioFallback);
+
+  const linesSuffix = `${buffer.length} line${buffer.length === 1 ? '' : 's'}`;
+  let statusText = `Live Translating CC (Local · 0 API) — ${linesSuffix}`;
+  if (sourceMode === 'audio-fallback') {
+    const skippedCount = Number(session.silentChunksSkipped) || 0;
+    const skipSuffix = skippedCount > 0 ? `, ${skippedCount} silent skipped` : '';
+    statusText = `Audio Fallback (API · 18s) — ${linesSuffix}${skipSuffix}`;
+  } else if (sourceMode === 'cc-probing') {
+    statusText = `Checking CC (Local · 0 API) — ${linesSuffix}`;
+  } else if (sourceMode === 'audio-paused-conflict') {
+    statusText = `CC Watching (Audio Fallback paused for recording) — ${linesSuffix}`;
+  } else if (sourceMode === 'audio-needs-invocation') {
+    statusText = `CC Watching (Click toolbar icon for Audio Fallback) — ${linesSuffix}`;
+  } else if (sourceMode === 'cc-no-api-key') {
+    statusText = `CC Watching (Local only — no Gemini API key) — ${linesSuffix}`;
+  } else if (session.engine === 'gemini-batch') {
+    statusText = `Live Translating CC (Gemini Batch) — ${linesSuffix}`;
+  }
+  els.translateStatusText.textContent = statusText;
+
+  if (isRunning && session.fallbackNotice) {
+    if (session.fallbackNotice !== lastShownFallbackNotice) {
+      lastShownFallbackNotice = session.fallbackNotice;
+      const isWarn =
+        sourceMode === 'audio-needs-invocation' ||
+        sourceMode === 'audio-paused-conflict' ||
+        sourceMode === 'cc-no-api-key' ||
+        /rate limit/i.test(session.fallbackNotice);
+      setInlineFeedback(
+        'Live Translate',
+        session.fallbackNotice,
+        isWarn ? 'warning' : 'info'
+      );
+    }
+  } else {
+    lastShownFallbackNotice = '';
+  }
+
   els.meetingStartTranslateBtn.classList.toggle('hidden', isRunning);
   els.meetingStopTranslateBtn.classList.toggle('hidden', !isRunning);
-  els.meetingStartTranslateBtn.disabled = isStopping;
-  els.translateAudioFallbackToggle.checked = Boolean(session.audioFallbackEnabled);
+  els.translateAudioFallbackToggle.checked = session.audioFallbackEnabled !== false;
   els.translateAudioFallbackToggle.disabled = isRunning || isStopping;
   if (session.exportMode && els.translateExportMode.value !== session.exportMode) {
     els.translateExportMode.value = session.exportMode;
   }
 
-  els.meetingExportTranslateBtn.disabled = buffer.length === 0;
-  els.meetingClearTranslateBtn.disabled = buffer.length === 0 || isRunning;
+  syncStatefulButtonsDisabled(state);
 
   // Render committed lines safely with lang="zh-Hant" on every translated output element
   const mode = els.translateExportMode.value || 'bilingual';
@@ -302,8 +458,31 @@ function renderLiveTranslateUi(state) {
   }
 }
 
-async function sendBg(type, payload = {}) {
-  return chrome.runtime.sendMessage({ type, ...payload });
+async function sendBg(type, payload = {}, { timeoutMs = 120000 } = {}) {
+  const sendPromise = chrome.runtime.sendMessage({ type, ...payload });
+  if (!(timeoutMs > 0)) {
+    return sendPromise;
+  }
+
+  let timerId = null;
+  try {
+    return await Promise.race([
+      sendPromise,
+      new Promise((_, reject) => {
+        timerId = setTimeout(() => {
+          reject(
+            new Error(
+              `Request "${type}" timed out after ${Math.round(timeoutMs / 1000)}s. Reload the extension or refresh the tab and try again.`
+            )
+          );
+        }, timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+  }
 }
 
 async function getPanelActiveTab() {
@@ -316,15 +495,66 @@ async function getPanelActiveTab() {
   return latestState?.activeTab || null;
 }
 
-function setInlineFeedback(el, message, level = 'info') {
-  if (!el) return;
-  if (!message) {
-    el.textContent = '';
-    el.className = 'inline-feedback hidden';
+const NOTICE_LEVELS = new Set(['info', 'warning', 'error', 'success', 'accent']);
+
+function processNextNotice() {
+  const dialog = els.noticeDialog;
+  if (!dialog || dialog.open || noticeQueue.length === 0) return;
+
+  activeNotice = noticeQueue.shift();
+  const safeLevel = NOTICE_LEVELS.has(activeNotice.level) ? activeNotice.level : 'info';
+
+  els.noticeDialogTitle.textContent = activeNotice.title || 'Notice';
+  els.noticeDialogMessage.textContent = activeNotice.message || '';
+  els.noticeDialogCard.className = `notice-dialog-card notice-${safeLevel}`;
+
+  if (activeNotice.actionLabel && typeof activeNotice.onAction === 'function') {
+    els.noticeDialogActionBtn.textContent = activeNotice.actionLabel;
+    els.noticeDialogActionBtn.classList.remove('hidden');
+  } else {
+    els.noticeDialogActionBtn.textContent = '';
+    els.noticeDialogActionBtn.classList.add('hidden');
+  }
+
+  dialog.showModal();
+}
+
+function showNoticePopup({
+  title = 'Notice',
+  message = '',
+  level = 'info',
+  bannerKey = null,
+  actionLabel = '',
+  onAction = null
+} = {}) {
+  const text = String(message || '').trim();
+  if (!text) return;
+
+  if (
+    activeNotice &&
+    activeNotice.title === title &&
+    activeNotice.message === text &&
+    activeNotice.bannerKey === bannerKey
+  ) {
     return;
   }
-  el.textContent = message;
-  el.className = `inline-feedback feedback-${level}`;
+
+  const alreadyQueued = noticeQueue.some(
+    (item) => item.title === title && item.message === text && item.bannerKey === bannerKey
+  );
+  if (alreadyQueued) return;
+
+  noticeQueue.push({ title, message: text, level, bannerKey, actionLabel, onAction });
+  processNextNotice();
+}
+
+function setInlineFeedback(context, message, level = 'info') {
+  if (!message) return;
+  showNoticePopup({
+    title: typeof context === 'string' && context.trim() ? context.trim() : 'Notice',
+    message,
+    level
+  });
 }
 
 function formatBridgeError(err) {
@@ -453,39 +683,64 @@ function renderState(state) {
     els.manualNotebookCard.classList.add('hidden');
   }
 
-  // Banners
+  // Banners -> route into unified dismissible popup modal without re-triggering on state refreshes
   const banners = state.banners || {};
-  if (banners.captionFallback?.visible) {
-    els.bannerCaptionReason.textContent =
-      banners.captionFallback.reason || 'No caption tracks found on this video.';
-    els.bannerCaptionFallback.classList.remove('hidden');
-  } else {
-    els.bannerCaptionFallback.classList.add('hidden');
-  }
+  const bannerSpecs = [
+    {
+      key: 'captionFallback',
+      data: banners.captionFallback,
+      title: 'Captions Unavailable — Tier 2 Ready',
+      message: banners.captionFallback?.reason || 'No caption tracks found on this video.',
+      level: 'warning',
+      actionLabel: 'Switch to Noise-Proof Tab Audio Capture',
+      onAction: () =>
+        sendBg('START_TAB_AUDIO', {
+          targetTabId: banners.captionFallback?.tabId || latestState?.activeTab?.id || null
+        }).then((resp) => {
+          if (resp?.state) renderState(resp.state);
+        })
+    },
+    {
+      key: 'tabInvocationNeeded',
+      data: banners.tabInvocationNeeded,
+      title: banners.tabInvocationNeeded?.title || 'One-Time Tab Activation Needed',
+      message: banners.tabInvocationNeeded?.message || '',
+      level: 'info'
+    },
+    {
+      key: 'rateLimitFallback',
+      data: banners.rateLimitFallback,
+      title: 'Google Drive OCR Fallback Active',
+      message:
+        banners.rateLimitFallback?.message ||
+        'Gemini Free Tier limit reached — switched automatically to Google Drive OCR + Direct Image Save.',
+      level: 'accent'
+    },
+    {
+      key: 'downloadUploadPrompt',
+      data: banners.downloadUploadPrompt,
+      title: 'Course Material Routed',
+      message: banners.downloadUploadPrompt?.message || '',
+      level: 'info'
+    }
+  ];
 
-  if (banners.tabInvocationNeeded?.visible) {
-    els.bannerTabInvocationTitle.textContent =
-      banners.tabInvocationNeeded.title || 'One-Time Tab Activation Needed';
-    els.bannerTabInvocationMsg.textContent = banners.tabInvocationNeeded.message || '';
-    els.bannerTabInvocation.classList.remove('hidden');
-  } else {
-    els.bannerTabInvocation.classList.add('hidden');
-  }
-
-  if (banners.rateLimitFallback?.visible) {
-    els.bannerRateLimitMsg.textContent =
-      banners.rateLimitFallback.message ||
-      'Gemini Free Tier limit reached — switched automatically to Google Drive OCR + Direct Image Save.';
-    els.bannerRateLimit.classList.remove('hidden');
-  } else {
-    els.bannerRateLimit.classList.add('hidden');
-  }
-
-  if (banners.downloadUploadPrompt?.visible) {
-    els.downloadPromptText.textContent = banners.downloadUploadPrompt.message || '';
-    els.downloadPromptBanner.classList.remove('hidden');
-  } else {
-    els.downloadPromptBanner.classList.add('hidden');
+  for (const spec of bannerSpecs) {
+    if (!spec.data?.visible) {
+      seenBannerSignatures.delete(spec.key);
+      continue;
+    }
+    const sig = `${spec.title}|${spec.message}`;
+    if (seenBannerSignatures.get(spec.key) === sig) continue;
+    seenBannerSignatures.set(spec.key, sig);
+    showNoticePopup({
+      title: spec.title,
+      message: spec.message,
+      level: spec.level,
+      bannerKey: spec.key,
+      actionLabel: spec.actionLabel,
+      onAction: spec.onAction
+    });
   }
 
   // Recording state (shared tabCapture lock for Lecture Audio vs Meeting Audio)
@@ -498,12 +753,10 @@ function renderState(state) {
   els.recordingStatusBox.classList.toggle('hidden', !isLectureRec);
   els.stopAudioBtn.classList.toggle('hidden', !isLectureRec);
   els.recordTranscriptBtn.classList.toggle('hidden', isLectureRec);
-  els.recordTranscriptBtn.disabled = isRecBusy;
 
   els.meetingAudioStatusBox.classList.toggle('hidden', !isMeetingRec);
   els.meetingStopAudioBtn.classList.toggle('hidden', !isMeetingRec);
   els.meetingStartAudioBtn.classList.toggle('hidden', isMeetingRec);
-  els.meetingStartAudioBtn.disabled = isRecBusy;
 
   if (recState === 'recording') {
     updateRecordingTimerDisplay();
@@ -536,10 +789,10 @@ function renderState(state) {
   els.screenRecStatusBox.classList.toggle('hidden', !isScreenRec);
   els.meetingStopScreenBtn.classList.toggle('hidden', !isScreenRec);
   els.meetingStartScreenBtn.classList.toggle('hidden', isScreenRec);
-  els.meetingStartScreenBtn.disabled = isScreenBusy;
   els.screenCaptureMode.disabled = isScreenRec || isScreenBusy;
   els.screenIncludeMicToggle.disabled = isScreenRec || isScreenBusy;
   els.screenAiSummaryToggle.disabled = isScreenRec || isScreenBusy;
+  syncStatefulButtonsDisabled(state);
 
   if (isScreenRec) {
     updateScreenRecTimerDisplay();
@@ -690,7 +943,7 @@ function renderState(state) {
 }
 
 async function refreshState() {
-  const resp = await sendBg('GET_UI_STATE');
+  const resp = await sendBg('GET_UI_STATE', {}, { timeoutMs: 10000 });
   if (resp?.ok) renderState(resp.state);
 }
 
@@ -737,6 +990,62 @@ function setupNewCourseDialog() {
       })
     );
     if (resp?.state) renderState(resp.state);
+  });
+}
+
+function setupNoticeDialog() {
+  const dialog = els.noticeDialog;
+  if (!dialog) return;
+
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    const outside = (e) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    dialog.addEventListener('pointerdown', (e) => {
+      pressedOutside = outside(e);
+    });
+    dialog.addEventListener('pointerup', (e) => {
+      if (pressedOutside && outside(e)) dialog.close('dismiss');
+    });
+  }
+
+  els.noticeDialogXBtn?.addEventListener('click', () => {
+    dialog.close('dismiss');
+  });
+
+  els.noticeDialogCloseBtn?.addEventListener('click', () => {
+    dialog.close('dismiss');
+  });
+
+  els.noticeDialogActionBtn?.addEventListener('click', async () => {
+    const notice = activeNotice;
+    suppressDismissOnClose = true;
+    dialog.close('action');
+    if (typeof notice?.onAction === 'function') {
+      try {
+        await notice.onAction();
+      } catch (err) {
+        showNoticePopup({
+          title: notice.title || 'Notice',
+          message: formatBridgeError(err),
+          level: 'error'
+        });
+      }
+    }
+  });
+
+  dialog.addEventListener('close', () => {
+    const finished = activeNotice;
+    const shouldDismiss = !suppressDismissOnClose && Boolean(finished?.bannerKey);
+    activeNotice = null;
+    suppressDismissOnClose = false;
+
+    if (shouldDismiss) {
+      sendBg('DISMISS_BANNER', { bannerKey: finished.bannerKey }).catch(() => {});
+    }
+    processNextNotice();
   });
 }
 
@@ -897,15 +1206,6 @@ function wireEventListeners() {
     });
   });
 
-  els.switchTabAudioBtn.addEventListener('click', () => {
-    withProcessing(els.switchTabAudioBtn, async () => {
-      const resp = await sendBg('START_TAB_AUDIO', {
-        targetTabId: latestState?.banners?.captionFallback?.tabId || latestState?.activeTab?.id || null
-      });
-      if (resp?.state) renderState(resp.state);
-    });
-  });
-
   els.stopAudioBtn.addEventListener('click', () => {
     withProcessing(els.stopAudioBtn, async () => {
       const resp = await sendBg('STOP_TAB_AUDIO');
@@ -939,21 +1239,6 @@ function wireEventListeners() {
       });
       if (resp?.state) renderState(resp.state);
     });
-  });
-
-  els.dismissCaptionBannerBtn.addEventListener('click', async () => {
-    const resp = await sendBg('DISMISS_BANNER', { bannerKey: 'captionFallback' });
-    if (resp?.state) renderState(resp.state);
-  });
-
-  els.dismissInvocationBannerBtn.addEventListener('click', async () => {
-    const resp = await sendBg('DISMISS_BANNER', { bannerKey: 'tabInvocationNeeded' });
-    if (resp?.state) renderState(resp.state);
-  });
-
-  els.dismissRateLimitBannerBtn.addEventListener('click', async () => {
-    const resp = await sendBg('DISMISS_BANNER', { bannerKey: 'rateLimitFallback' });
-    if (resp?.state) renderState(resp.state);
   });
 
   // Drag and drop / file picker fallback for course materials
@@ -1038,7 +1323,6 @@ function wireEventListeners() {
   });
 
   els.meetingStartAudioBtn.addEventListener('click', () => {
-    setInlineFeedback(els.meetingAudioFeedback, '');
     withProcessing(els.meetingStartAudioBtn, async () => {
       try {
         const activeTab = await getPanelActiveTab();
@@ -1050,37 +1334,35 @@ function wireEventListeners() {
         if (resp?.state) renderState(resp.state);
         if (!resp?.ok) {
           setInlineFeedback(
-            els.meetingAudioFeedback,
+            'Meeting Audio',
             resp?.error || 'Could not start meeting tab audio.',
             resp?.code === 'TAB_NOT_INVOKED' ? 'warning' : 'error'
           );
         }
       } catch (err) {
-        setInlineFeedback(els.meetingAudioFeedback, formatBridgeError(err), 'error');
+        setInlineFeedback('Meeting Audio', formatBridgeError(err), 'error');
       }
     });
   });
 
   els.meetingStopAudioBtn.addEventListener('click', () => {
-    setInlineFeedback(els.meetingAudioFeedback, '');
     withProcessing(els.meetingStopAudioBtn, async () => {
       try {
         const resp = await sendBg('STOP_TAB_AUDIO');
         if (resp?.state) renderState(resp.state);
         if (resp?.ok) {
           els.latestNotesDetails.open = true;
-          setInlineFeedback(els.meetingAudioFeedback, 'Meeting summary saved to Study Notes.', 'success');
+          setInlineFeedback('Meeting Audio', 'Meeting summary saved to Study Notes.', 'success');
         } else {
-          setInlineFeedback(els.meetingAudioFeedback, resp?.error || 'Failed stopping meeting audio.', 'error');
+          setInlineFeedback('Meeting Audio', resp?.error || 'Failed stopping meeting audio.', 'error');
         }
       } catch (err) {
-        setInlineFeedback(els.meetingAudioFeedback, formatBridgeError(err), 'error');
+        setInlineFeedback('Meeting Audio', formatBridgeError(err), 'error');
       }
     });
   });
 
   els.meetingStartScreenBtn.addEventListener('click', () => {
-    setInlineFeedback(els.meetingScreenFeedback, '');
     withProcessing(els.meetingStartScreenBtn, async () => {
       try {
         let includeMic = Boolean(els.screenIncludeMicToggle.checked);
@@ -1105,19 +1387,18 @@ function wireEventListeners() {
         if (resp?.state) renderState(resp.state);
         if (!resp?.ok && !resp?.cancelled) {
           setInlineFeedback(
-            els.meetingScreenFeedback,
+            'Local Screen Recording',
             resp?.error || 'Could not start local screen recording.',
             'error'
           );
         }
       } catch (err) {
-        setInlineFeedback(els.meetingScreenFeedback, formatBridgeError(err), 'error');
+        setInlineFeedback('Local Screen Recording', formatBridgeError(err), 'error');
       }
     });
   });
 
   els.meetingStopScreenBtn.addEventListener('click', () => {
-    setInlineFeedback(els.meetingScreenFeedback, '');
     withProcessing(els.meetingStopScreenBtn, async () => {
       try {
         const resp = await sendBg('STOP_SCREEN_RECORDING');
@@ -1125,37 +1406,41 @@ function wireEventListeners() {
         if (resp?.ok) {
           els.latestNotesDetails.open = true;
           setInlineFeedback(
-            els.meetingScreenFeedback,
+            'Local Screen Recording',
             `Saved locally to Downloads/${resp.relativePath}`,
             'success'
           );
         } else {
-          setInlineFeedback(els.meetingScreenFeedback, resp?.error || 'Failed saving recording.', 'error');
+          setInlineFeedback('Local Screen Recording', resp?.error || 'Failed saving recording.', 'error');
         }
       } catch (err) {
-        setInlineFeedback(els.meetingScreenFeedback, formatBridgeError(err), 'error');
+        setInlineFeedback('Local Screen Recording', formatBridgeError(err), 'error');
       }
     });
   });
 
   // Card 1: Live Translate (EN -> zh-Hant)
   els.meetingStartTranslateBtn.addEventListener('click', () => {
-    setInlineFeedback(els.meetingTranslateFeedback, '');
-    withProcessing(els.meetingStartTranslateBtn, async () => {
-      try {
-        // Trigger Translator.create() directly inside the user's button click gesture!
-        let engine = 'on-device';
-        if (!onDeviceTranslator) {
-          const avail = await checkOnDeviceTranslatorAvailability();
-          if (avail === 'available' || avail === 'downloadable' || avail === 'downloading') {
-            if (avail !== 'available') {
-              els.translateProgressWrap.classList.remove('hidden');
-              els.translateProgressBar.value = 0;
-              els.translateProgressText.textContent = 'Downloading on-device EN → 繁體中文 model (0%)...';
-            }
+    withProcessing(
+      els.meetingStartTranslateBtn,
+      async ({ setLabel }) => {
+        try {
+          // Trigger Translator.create() directly inside the user's button click gesture!
+          let engine = 'on-device';
+          let translatorTimedOut = false;
+          if (!onDeviceTranslator) {
             try {
               const instance = await acquireOnDeviceTranslator({
                 allowDownload: true,
+                availableTimeoutMs: 8000,
+                onAvailability(avail) {
+                  if (avail === 'downloadable' || avail === 'downloading') {
+                    els.translateProgressWrap.classList.remove('hidden');
+                    els.translateProgressBar.value = 0;
+                    els.translateProgressText.textContent = 'Downloading on-device EN → 繁體中文 model (0%)...';
+                    setLabel('Downloading model...');
+                  }
+                },
                 onProgress(loaded) {
                   const pct = Math.min(100, Math.round((loaded || 0) * 100));
                   els.translateProgressWrap.classList.remove('hidden');
@@ -1165,61 +1450,67 @@ function wireEventListeners() {
               });
               els.translateProgressWrap.classList.add('hidden');
               engine = instance ? 'on-device' : 'gemini-batch';
-            } catch {
+            } catch (err) {
               els.translateProgressWrap.classList.add('hidden');
               onDeviceTranslator = null;
               engine = 'gemini-batch';
+              translatorTimedOut = /timed out/i.test(err?.message || '');
             }
-          } else {
-            engine = 'gemini-batch';
           }
-        }
-        translatorFallbackMode = engine;
+          translatorFallbackMode = engine;
 
-        if (geminiBatchInterval) {
-          clearInterval(geminiBatchInterval);
-          geminiBatchInterval = null;
-        }
-        if (engine === 'gemini-batch') {
-          geminiBatchInterval = setInterval(() => {
-            if (latestState?.liveTranslateBuffer) {
-              drainUntranslatedBacklog(latestState.liveTranslateBuffer, { forceGeminiIfNoTranslator: true }).catch(() => {});
-            }
-          }, 16000);
-        }
+          if (geminiBatchInterval) {
+            clearInterval(geminiBatchInterval);
+            geminiBatchInterval = null;
+          }
+          if (engine === 'gemini-batch') {
+            geminiBatchInterval = setInterval(() => {
+              if (latestState?.liveTranslateBuffer) {
+                drainUntranslatedBacklog(latestState.liveTranslateBuffer, { forceGeminiIfNoTranslator: true }).catch(() => {});
+              }
+            }, 16000);
+          }
 
-        const activeTab = await getPanelActiveTab();
-        const resp = await sendBg('START_LIVE_TRANSLATE', {
-          targetTabId: activeTab?.id || null,
-          meetingTitle: els.meetingTitleInput.value.trim(),
-          platform: latestState?.activeTab?.meetingPlatform || null,
-          engine,
-          exportMode: els.translateExportMode.value || 'bilingual',
-          audioFallbackEnabled: Boolean(els.translateAudioFallbackToggle.checked),
-          clearPrevious: true
-        });
-        if (resp?.state) renderState(resp.state);
-        if (!resp?.ok) {
-          setInlineFeedback(
-            els.meetingTranslateFeedback,
-            resp?.error || 'Could not start Live Translate.',
-            'warning'
+          setLabel('Connecting to tab...');
+          const activeTab = await getPanelActiveTab();
+          const resp = await sendBg(
+            'START_LIVE_TRANSLATE',
+            {
+              targetTabId: activeTab?.id || null,
+              meetingTitle: els.meetingTitleInput.value.trim(),
+              platform: latestState?.activeTab?.meetingPlatform || null,
+              engine,
+              exportMode: els.translateExportMode.value || 'bilingual',
+              audioFallbackEnabled: Boolean(els.translateAudioFallbackToggle.checked),
+              clearPrevious: true
+            },
+            { timeoutMs: 15000 }
           );
-        } else if (engine === 'gemini-batch') {
-          setInlineFeedback(
-            els.meetingTranslateFeedback,
-            'On-device Translator unavailable in this browser — using Gemini Batch fallback every ~16s.',
-            'info'
-          );
+          if (resp?.state) renderState(resp.state);
+          if (!resp?.ok) {
+            setInlineFeedback(
+              'Live Translate',
+              resp?.error || 'Could not start Live Translate.',
+              'warning'
+            );
+          } else if (engine === 'gemini-batch') {
+            setInlineFeedback(
+              'Live Translate',
+              translatorTimedOut
+                ? 'On-device Translator timed out after 8s — switched to Gemini Batch fallback every ~16s.'
+                : 'On-device Translator unavailable in this browser — using Gemini Batch fallback every ~16s.',
+              'info'
+            );
+          }
+        } catch (err) {
+          setInlineFeedback('Live Translate', formatBridgeError(err), 'error');
         }
-      } catch (err) {
-        setInlineFeedback(els.meetingTranslateFeedback, formatBridgeError(err), 'error');
-      }
-    });
+      },
+      { label: 'Loading translator...' }
+    );
   });
 
   els.meetingStopTranslateBtn.addEventListener('click', () => {
-    setInlineFeedback(els.meetingTranslateFeedback, '');
     if (geminiBatchInterval) {
       clearInterval(geminiBatchInterval);
       geminiBatchInterval = null;
@@ -1227,7 +1518,7 @@ function wireEventListeners() {
     els.translateInterimBox.classList.add('hidden');
     withProcessing(els.meetingStopTranslateBtn, async () => {
       try {
-        const resp = await sendBg('STOP_LIVE_TRANSLATE');
+        const resp = await sendBg('STOP_LIVE_TRANSLATE', {}, { timeoutMs: 15000 });
         if (resp?.state) renderState(resp.state);
         if (latestState?.liveTranslateBuffer?.some((it) => it?.en && !it.zhHant)) {
           await drainUntranslatedBacklog(latestState.liveTranslateBuffer, {
@@ -1237,25 +1528,39 @@ function wireEventListeners() {
           await refreshState();
         }
         setInlineFeedback(
-          els.meetingTranslateFeedback,
+          'Live Translate',
           `Stopped Live Translate — ${(latestState?.liveTranslateBuffer || []).length} line(s) kept ready for .txt export.`,
           'success'
         );
       } catch (err) {
-        setInlineFeedback(els.meetingTranslateFeedback, formatBridgeError(err), 'error');
+        setInlineFeedback('Live Translate', formatBridgeError(err), 'error');
       }
     });
   });
 
   els.translateExportMode.addEventListener('change', async () => {
-    const resp = await sendBg('SET_LIVE_TRANSLATE_MODE', {
-      exportMode: els.translateExportMode.value || 'bilingual'
-    });
+    const resp = await sendBg(
+      'SET_LIVE_TRANSLATE_MODE',
+      {
+        exportMode: els.translateExportMode.value || 'bilingual'
+      },
+      { timeoutMs: 10000 }
+    );
+    if (resp?.state) renderState(resp.state);
+  });
+
+  els.translateAudioFallbackToggle.addEventListener('change', async () => {
+    const resp = await sendBg(
+      'SET_LIVE_TRANSLATE_AUDIO_FALLBACK',
+      {
+        audioFallbackEnabled: els.translateAudioFallbackToggle.checked
+      },
+      { timeoutMs: 10000 }
+    ).catch(() => null);
     if (resp?.state) renderState(resp.state);
   });
 
   els.meetingExportTranslateBtn.addEventListener('click', () => {
-    setInlineFeedback(els.meetingTranslateFeedback, '');
     withProcessing(els.meetingExportTranslateBtn, async () => {
       try {
         // Guardrail 1: Backfill any untranslated lines before writing UTF-8 BOM .txt
@@ -1265,31 +1570,34 @@ function wireEventListeners() {
           });
           await sequentialTranslatorQueue.waitForIdle();
         }
-        const resp = await sendBg('EXPORT_LIVE_TRANSLATE_TXT', {
-          exportMode: els.translateExportMode.value || 'bilingual'
-        });
+        const resp = await sendBg(
+          'EXPORT_LIVE_TRANSLATE_TXT',
+          {
+            exportMode: els.translateExportMode.value || 'bilingual'
+          },
+          { timeoutMs: 20000 }
+        );
         if (resp?.state) renderState(resp.state);
         if (resp?.ok) {
           setInlineFeedback(
-            els.meetingTranslateFeedback,
+            'Live Translate',
             `Exported ${resp.lineCount} line(s) to Downloads/${resp.relativePath}`,
             'success'
           );
         } else {
-          setInlineFeedback(els.meetingTranslateFeedback, resp?.error || 'Export failed.', 'error');
+          setInlineFeedback('Live Translate', resp?.error || 'Export failed.', 'error');
         }
       } catch (err) {
-        setInlineFeedback(els.meetingTranslateFeedback, formatBridgeError(err), 'error');
+        setInlineFeedback('Live Translate', formatBridgeError(err), 'error');
       }
     });
   });
 
   els.meetingClearTranslateBtn.addEventListener('click', () => {
-    setInlineFeedback(els.meetingTranslateFeedback, '');
     withProcessing(els.meetingClearTranslateBtn, async () => {
-      const resp = await sendBg('CLEAR_LIVE_TRANSLATE_BUFFER');
+      const resp = await sendBg('CLEAR_LIVE_TRANSLATE_BUFFER', {}, { timeoutMs: 10000 });
       if (resp?.state) renderState(resp.state);
-      setInlineFeedback(els.meetingTranslateFeedback, 'Translation buffer cleared.', 'info');
+      setInlineFeedback('Live Translate', 'Translation buffer cleared.', 'info');
     });
   });
 
@@ -1403,8 +1711,15 @@ function setupTabs() {
 
 setupTabs();
 setupNewCourseDialog();
+setupNoticeDialog();
 setupSettingsDrawer();
 wireEventListeners();
+
+try {
+  chrome.runtime.connect({ name: 'cpd-sidepanel' });
+} catch {
+  // ignore port connect errors in non-extension contexts
+}
 
 window.addEventListener('pagehide', () => {
   try {

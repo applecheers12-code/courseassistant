@@ -147,6 +147,263 @@ async function stopCapture() {
 }
 
 // ============================================================================
+// Isolated Live Translate Audio Fallback Recorder + Local RMS Silence Gate
+// Completely separate from Section 2 tabCapture & Section 3 screenRec globals.
+// ============================================================================
+
+const LT_RMS_SAMPLE_INTERVAL_MS = 200;
+const LT_SPEECH_FRAME_RMS_THRESHOLD = 0.008; // ~ -42 dBFS
+const LT_MIN_ACTIVE_SPEECH_FRAMES = 2; // >= 0.4s audible speech in 18s chunk
+const LT_OVERALL_RMS_THRESHOLD = 0.003; // ~ -50 dBFS
+
+const ltAudio = {
+  active: false,
+  mediaStream: null,
+  audioContext: null,
+  sourceNode: null,
+  analyser: null,
+  sampleBuffer: null,
+  rmsTimer: null,
+  recorder: null,
+  chunks: [],
+  mimeType: 'audio/webm',
+  sumSq: 0,
+  sampleCount: 0,
+  maxFrameRms: 0,
+  activeSpeechFrames: 0
+};
+
+function resetLtRmsStats() {
+  ltAudio.sumSq = 0;
+  ltAudio.sampleCount = 0;
+  ltAudio.maxFrameRms = 0;
+  ltAudio.activeSpeechFrames = 0;
+}
+
+function sampleLtRms() {
+  if (!ltAudio.analyser || !ltAudio.sampleBuffer) return;
+  ltAudio.analyser.getFloatTimeDomainData(ltAudio.sampleBuffer);
+  const buf = ltAudio.sampleBuffer;
+  let frameSumSq = 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    const v = buf[i];
+    frameSumSq += v * v;
+  }
+  const frameRms = Math.sqrt(frameSumSq / buf.length);
+  ltAudio.sumSq += frameSumSq;
+  ltAudio.sampleCount += buf.length;
+  if (frameRms > ltAudio.maxFrameRms) {
+    ltAudio.maxFrameRms = frameRms;
+  }
+  if (frameRms >= LT_SPEECH_FRAME_RMS_THRESHOLD) {
+    ltAudio.activeSpeechFrames += 1;
+  }
+}
+
+async function cleanupLtAudioResources() {
+  ltAudio.active = false;
+  if (ltAudio.rmsTimer !== null) {
+    clearInterval(ltAudio.rmsTimer);
+    ltAudio.rmsTimer = null;
+  }
+
+  try {
+    if (ltAudio.recorder && ltAudio.recorder.state !== 'inactive') {
+      ltAudio.recorder.stop();
+    }
+  } catch {
+    // ignore recorder stop errors
+  }
+  ltAudio.recorder = null;
+  ltAudio.chunks = [];
+
+  try {
+    if (ltAudio.sourceNode) {
+      ltAudio.sourceNode.disconnect();
+      ltAudio.sourceNode = null;
+    }
+  } catch {
+    // ignore disconnect errors
+  }
+
+  try {
+    if (ltAudio.analyser) {
+      ltAudio.analyser.disconnect();
+      ltAudio.analyser = null;
+    }
+  } catch {
+    // ignore disconnect errors
+  }
+
+  try {
+    if (ltAudio.audioContext && ltAudio.audioContext.state !== 'closed') {
+      await ltAudio.audioContext.close();
+    }
+  } catch {
+    // ignore close errors
+  }
+  ltAudio.audioContext = null;
+
+  if (ltAudio.mediaStream) {
+    for (const track of ltAudio.mediaStream.getTracks()) {
+      try {
+        track.stop();
+      } catch {
+        // ignore stop errors
+      }
+    }
+    ltAudio.mediaStream = null;
+  }
+
+  ltAudio.sampleBuffer = null;
+  resetLtRmsStats();
+}
+
+function startLtMediaRecorder() {
+  const preferredMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+    ? 'audio/webm;codecs=opus'
+    : 'audio/webm';
+  ltAudio.mimeType = preferredMime;
+  ltAudio.chunks = [];
+
+  const rec = new MediaRecorder(ltAudio.mediaStream, {
+    mimeType: preferredMime,
+    audioBitsPerSecond: 24000
+  });
+  rec.ondataavailable = (event) => {
+    if (event.data && event.data.size > 0) {
+      ltAudio.chunks.push(event.data);
+    }
+  };
+  rec.start(1000);
+  ltAudio.recorder = rec;
+}
+
+async function startLtAudioCapture(streamId) {
+  if (!streamId) {
+    throw new Error('Missing tabCapture streamId for Live Translate.');
+  }
+  await cleanupLtAudioResources();
+
+  const mediaStream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      mandatory: {
+        chromeMediaSource: 'tab',
+        chromeMediaSourceId: streamId
+      }
+    },
+    video: false
+  });
+  ltAudio.mediaStream = mediaStream;
+
+  const ctx = new AudioContext();
+  if (ctx.state === 'suspended') {
+    await ctx.resume();
+  }
+  ltAudio.audioContext = ctx;
+
+  const sourceNode = ctx.createMediaStreamSource(mediaStream);
+  sourceNode.connect(ctx.destination); // keep tab playback unmuted
+  ltAudio.sourceNode = sourceNode;
+
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 2048;
+  sourceNode.connect(analyser);
+  ltAudio.analyser = analyser;
+  ltAudio.sampleBuffer = new Float32Array(analyser.fftSize);
+
+  const audioTrack = mediaStream.getAudioTracks()[0];
+  if (audioTrack) {
+    audioTrack.addEventListener('ended', () => {
+      if (ltAudio.active) {
+        chrome.runtime.sendMessage({ type: 'OFFSCREEN_LT_AUDIO_TRACK_ENDED' }).catch(() => {});
+      }
+    });
+  }
+
+  resetLtRmsStats();
+  ltAudio.rmsTimer = setInterval(sampleLtRms, LT_RMS_SAMPLE_INTERVAL_MS);
+  ltAudio.active = true;
+  startLtMediaRecorder();
+
+  return {
+    ok: true,
+    mimeType: ltAudio.mimeType,
+    audioTracks: mediaStream.getAudioTracks().length
+  };
+}
+
+async function flushLtAudioChunk({ restart = true } = {}) {
+  if (!ltAudio.active || !ltAudio.recorder) {
+    throw new Error('Live Translate audio capture is not active.');
+  }
+
+  const recRef = ltAudio.recorder;
+  const mimeType = ltAudio.mimeType || 'audio/webm';
+  const blob = await new Promise((resolve, reject) => {
+    recRef.onerror = (ev) => {
+      reject(new Error(ev?.error?.message || 'Live Translate MediaRecorder flush error.'));
+    };
+    recRef.onstop = () => {
+      resolve(new Blob(ltAudio.chunks, { type: mimeType }));
+    };
+
+    if (recRef.state === 'inactive') {
+      resolve(new Blob(ltAudio.chunks, { type: mimeType }));
+    } else {
+      recRef.stop();
+    }
+  });
+
+  const sumSq = ltAudio.sumSq;
+  const sampleCount = ltAudio.sampleCount;
+  const maxFrameRms = ltAudio.maxFrameRms;
+  const activeSpeechFrames = ltAudio.activeSpeechFrames;
+  const overallRms = sampleCount > 0 ? Math.sqrt(sumSq / sampleCount) : 0;
+  resetLtRmsStats();
+
+  const hasLiveTrack = Boolean(
+    ltAudio.mediaStream?.getAudioTracks().some((track) => track.readyState === 'live')
+  );
+  if (restart && ltAudio.active && hasLiveTrack) {
+    startLtMediaRecorder();
+  }
+
+  if (
+    activeSpeechFrames < LT_MIN_ACTIVE_SPEECH_FRAMES ||
+    overallRms < LT_OVERALL_RMS_THRESHOLD ||
+    blob.size < 1000
+  ) {
+    return {
+      ok: true,
+      skippedSilence: true,
+      overallRms,
+      maxFrameRms,
+      activeSpeechFrames,
+      byteLength: blob.size
+    };
+  }
+
+  const buffer = await blob.arrayBuffer();
+  const base64Audio = arrayBufferToBase64(buffer);
+  return {
+    ok: true,
+    skippedSilence: false,
+    base64Audio,
+    mimeType,
+    byteLength: blob.size,
+    overallRms,
+    maxFrameRms,
+    activeSpeechFrames
+  };
+}
+
+async function stopLtAudioCapture() {
+  await cleanupLtAudioResources();
+  return { ok: true };
+}
+
+// ============================================================================
 // Local OPFS Screen Video + Audio / Audio-Only Recorder (desktopCapture / getDisplayMedia)
 // Independent from tabCapture so closing the Side Panel never interrupts recording.
 // ============================================================================
@@ -646,11 +903,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       } else if (message.type === 'OFFSCREEN_REVOKE_SCREEN_BLOB') {
         const res = await revokeScreenRecordingBlob();
         sendResponse(res);
+      } else if (message.type === 'OFFSCREEN_START_LT_AUDIO') {
+        const res = await startLtAudioCapture(message.streamId);
+        sendResponse(res);
+      } else if (message.type === 'OFFSCREEN_FLUSH_LT_AUDIO_CHUNK') {
+        const res = await flushLtAudioChunk({ restart: message.restart !== false });
+        sendResponse(res);
+      } else if (message.type === 'OFFSCREEN_STOP_LT_AUDIO') {
+        const res = await stopLtAudioCapture();
+        sendResponse(res);
       } else if (message.type === 'OFFSCREEN_STATUS') {
         sendResponse({
           ok: true,
           isRecording: mediaRecorder?.state === 'recording',
           isScreenRecording: screenRec.active,
+          isLtAudioActive: ltAudio.active,
           audioContextState: audioContext?.state || 'closed',
           destinationConnected,
           chunksCount: recordedChunks.length
@@ -661,6 +928,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     } catch (err) {
       if (message.type === 'OFFSCREEN_START_SCREEN_RECORD' || message.type === 'OFFSCREEN_STOP_SCREEN_RECORD') {
         await cleanupScreenCaptureStreams();
+      } else if (String(message.type || '').includes('LT_AUDIO')) {
+        await cleanupLtAudioResources();
       } else {
         await cleanupAudioResources();
       }

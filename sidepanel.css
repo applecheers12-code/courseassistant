@@ -359,6 +359,12 @@ body.popup-surface {
   color: #166534;
 }
 
+.badge-warning {
+  background-color: var(--warn-bg);
+  color: var(--warn-text);
+  border: 1px solid var(--warn-border);
+}
+
 .shortcut-pill,
 kbd {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -664,6 +670,99 @@ dialog::backdrop {
   margin-top: 4px;
 }
 
+#notice-dialog {
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  padding: 0;
+  width: min(350px, 92vw);
+  max-width: none;
+  box-shadow: 0 18px 42px rgba(15, 23, 42, 0.28);
+}
+
+.notice-dialog-card {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-top: 4px solid var(--accent-border);
+}
+
+.notice-dialog-card.notice-info {
+  border-top-color: var(--accent-border);
+}
+
+.notice-dialog-card.notice-accent {
+  border-top-color: var(--brand-color);
+}
+
+.notice-dialog-card.notice-warning {
+  border-top-color: var(--warn-border);
+  background-color: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.notice-dialog-card.notice-error {
+  border-top-color: var(--danger-color);
+  background-color: #fef2f2;
+  color: #991b1b;
+}
+
+.notice-dialog-card.notice-success {
+  border-top-color: var(--success-color);
+  background-color: #f0fdf4;
+  color: #166534;
+}
+
+@media (prefers-color-scheme: dark) {
+  .notice-dialog-card.notice-error {
+    background-color: #450a0a;
+    color: #fecaca;
+  }
+
+  .notice-dialog-card.notice-success {
+    background-color: #052e16;
+    color: #bbf7d0;
+  }
+}
+
+.notice-dialog-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.notice-dialog-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.notice-close-x {
+  padding: 2px 7px;
+  line-height: 1.2;
+  flex-shrink: 0;
+}
+
+.notice-dialog-message {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.notice-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
+
 /* Navigation Drawer (Settings) following modern-web-guidance navigation-drawer */
 .Drawer {
   --drawer-width: min(23em, 88dvw, 100dvw - 24px);
@@ -953,6 +1052,16 @@ dialog::backdrop {
   border-radius: 50%;
   background-color: #059669;
   flex-shrink: 0;
+}
+
+.cc-watch-bar.is-api-fallback {
+  background-color: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+}
+
+.cc-watch-bar.is-api-fallback .cc-dot {
+  background-color: #d97706;
 }
 
 .checkbox-stack {

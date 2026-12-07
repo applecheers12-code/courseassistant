@@ -513,9 +513,10 @@ async function ensureOffscreenDocument() {
 
 async function closeOffscreenIfOpen({ force = false } = {}) {
   if (!force) {
-    const [recSession, screenSession] = await Promise.all([
+    const [recSession, screenSession, ltSession] = await Promise.all([
       getRecordingSession(),
-      getScreenRecordingSession()
+      getScreenRecordingSession(),
+      getLiveTranslateSession()
     ]);
     if (
       recSession.state === 'starting' ||
@@ -524,7 +525,9 @@ async function closeOffscreenIfOpen({ force = false } = {}) {
       screenSession.state === 'picking' ||
       screenSession.state === 'recording' ||
       screenSession.state === 'stopping' ||
-      activeScreenDownloadId !== null
+      activeScreenDownloadId !== null ||
+      liveTranslateAudioStreamActive ||
+      (ltSession.state === 'running' && ltSession.sourceMode === 'audio-fallback')
     ) {
       return;
     }
@@ -871,6 +874,8 @@ async function handleStartTabAudio({
   const cleanMeetingTitle =
     resolvedMode === 'meeting' ? String(meetingTitle || '').trim() || null : null;
 
+  await pauseLiveTranslateAudioForRecording();
+
   await setRecordingSession({
     state: 'starting',
     mode: resolvedMode,
@@ -1121,6 +1126,7 @@ async function handleStopTabAudio() {
       );
     }
     notifyUiStateChanged();
+    await maybeResumeLiveTranslateAudioAfterRecording().catch(() => {});
     return { ok: true, mode: isMeetingMode ? 'meeting' : 'lecture', markdownOutput, byteLength: stopResp.byteLength, syncResult };
   } catch (err) {
     await closeOffscreenIfOpen().catch(() => {});
@@ -1137,6 +1143,7 @@ async function handleStopTabAudio() {
     const msg = err?.message || String(err);
     await appendActivityLog('error', `Failed finishing tab audio capture: ${msg}`, course?.name || '');
     notifyUiStateChanged();
+    await maybeResumeLiveTranslateAudioAfterRecording().catch(() => {});
     return { ok: false, error: msg };
   }
 }
@@ -1695,6 +1702,74 @@ async function handleStopScreenRecording() {
 
 let liveTranslateAudioFallbackTimer = null;
 let liveTranslateAudioChunkBusy = false;
+let liveTranslateProbeTimer = null;
+let liveTranslateAudioStreamActive = false;
+let liveTranslateRateLimitUntil = 0;
+let lastInterimSessionWriteAt = 0;
+const activeSidePanelPorts = new Set();
+
+const CC_PROBE_UNAVAILABLE_MS = 5000;
+const CC_PROBE_GRACE_MS = 15000;
+const LIVE_TRANSLATE_AUDIO_CHUNK_MS = 18000;
+const LIVE_TRANSLATE_RATE_LIMIT_COOLDOWN_MS = 60000;
+const SUBFRAME_MEETING_PLATFORMS = new Set(['zoom', 'meet', 'goto']);
+
+function isKnownMeetingPlatformId(platformId) {
+  return typeof platformId === 'string' && SUBFRAME_MEETING_PLATFORMS.has(platformId);
+}
+
+async function withTimeout(promise, ms, errorMessage) {
+  if (!(ms > 0)) return promise;
+  let timerId = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timerId = setTimeout(() => {
+          reject(new Error(errorMessage || `Operation timed out after ${Math.round(ms / 1000)}s.`));
+        }, ms);
+      })
+    ]);
+  } finally {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+  }
+}
+
+async function executeCaptionScriptOnTab(
+  tabId,
+  { func, args = [], preferAllFrames = false, timeoutMs = 8000 } = {}
+) {
+  const buildTarget = (allFrames) => ({ tabId, allFrames });
+  const run = (allFrames, ms) => {
+    const scriptOpts = {
+      target: buildTarget(allFrames),
+      func
+    };
+    if (args.length > 0) {
+      scriptOpts.args = args;
+    }
+    return withTimeout(
+      chrome.scripting.executeScript(scriptOpts),
+      ms,
+      `Tab script injection timed out after ${Math.round(ms / 1000)}s.`
+    );
+  };
+
+  if (preferAllFrames) {
+    try {
+      const injections = await run(true, Math.min(timeoutMs, 5000));
+      return { injections, usedAllFrames: true };
+    } catch {
+      const injections = await run(false, timeoutMs);
+      return { injections, usedAllFrames: false };
+    }
+  }
+
+  const injections = await run(false, timeoutMs);
+  return { injections, usedAllFrames: false };
+}
 
 function stopLiveTranslateAudioFallbackLoop() {
   if (liveTranslateAudioFallbackTimer !== null) {
@@ -1703,13 +1778,235 @@ function stopLiveTranslateAudioFallbackLoop() {
   }
 }
 
-async function runSingleLiveTranslateAudioChunk() {
-  if (liveTranslateAudioChunkBusy) return;
-  const session = await getLiveTranslateSession();
-  if (session.state !== 'running' || !session.audioFallbackEnabled || !session.tabId) return;
+function clearLiveTranslateProbeTimer() {
+  if (liveTranslateProbeTimer !== null) {
+    clearTimeout(liveTranslateProbeTimer);
+    liveTranslateProbeTimer = null;
+  }
+}
 
-  // Skip audio chunk if live DOM captions were seen recently (< 19s ago)
-  if (session.lastCaptionAt && Date.now() - Date.parse(session.lastCaptionAt) < 19000) {
+async function stopLiveTranslateAudioStream({ closeOffscreen = true } = {}) {
+  stopLiveTranslateAudioFallbackLoop();
+  liveTranslateAudioStreamActive = false;
+  await chrome.runtime
+    .sendMessage({ target: 'offscreen', type: 'OFFSCREEN_STOP_LT_AUDIO' })
+    .catch(() => {});
+  if (closeOffscreen) {
+    await closeOffscreenIfOpen().catch(() => {});
+  }
+}
+
+async function startLiveTranslateAudioStream(session) {
+  if (!session || session.state !== 'running' || !session.audioFallbackEnabled || !session.tabId) {
+    return { ok: false, error: 'Live Translate session is not eligible for audio fallback.' };
+  }
+
+  const recSession = await getRecordingSession();
+  if (recSession.state !== 'idle') {
+    await setLiveTranslateSession({
+      sourceMode: 'audio-paused-conflict',
+      fallbackNotice:
+        'Audio fallback paused while Meeting/Tab Audio Recording is active (CC still watching).'
+    });
+    notifyUiStateChanged();
+    return { ok: false, error: 'Recording session active.' };
+  }
+
+  const courses = await getCourses();
+  const course = courses.find((c) => c.id === session.courseId) || (await resolveActiveCourse());
+
+  try {
+    await stopLiveTranslateAudioStream({ closeOffscreen: false });
+    const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: session.tabId });
+    if (!streamId) {
+      throw new Error('tabCapture did not return a media stream ID.');
+    }
+
+    await ensureOffscreenDocument();
+    const startResp = await chrome.runtime.sendMessage({
+      target: 'offscreen',
+      type: 'OFFSCREEN_START_LT_AUDIO',
+      streamId
+    });
+    if (!startResp?.ok) {
+      throw new Error(startResp?.error || 'Offscreen Live Translate audio capture failed to start.');
+    }
+
+    liveTranslateAudioStreamActive = true;
+    await setLiveTranslateSession({
+      sourceMode: 'audio-fallback',
+      fallbackNotice: null
+    });
+    await refreshExtensionBadge();
+
+    stopLiveTranslateAudioFallbackLoop();
+    liveTranslateAudioFallbackTimer = setInterval(() => {
+      runSingleLiveTranslateAudioChunk().catch(() => {});
+    }, LIVE_TRANSLATE_AUDIO_CHUNK_MS);
+
+    await appendActivityLog(
+      'info',
+      `No captions detected — switched Live Translate to 18s Audio Fallback (API, silent chunks skipped locally) for "${session.meetingTitle || 'tab'}".`,
+      course?.name || ''
+    );
+    notifyUiStateChanged();
+    return { ok: true };
+  } catch (err) {
+    const message = err?.message || String(err);
+    liveTranslateAudioStreamActive = false;
+    stopLiveTranslateAudioFallbackLoop();
+    await closeOffscreenIfOpen().catch(() => {});
+
+    const isNotInvoked = /extension has not been invoked|activetab|cannot capture a tab/i.test(message);
+    if (isNotInvoked) {
+      const notice =
+        'No CC detected. Click the Course Companion toolbar icon once on this tab (or press Alt+Shift+T), then restart Live Translate for Audio Fallback.';
+      await setLiveTranslateSession({
+        sourceMode: 'audio-needs-invocation',
+        fallbackNotice: notice
+      });
+      await appendActivityLog('warning', notice, course?.name || '');
+      notifyUiStateChanged();
+      return { ok: false, code: 'TAB_NOT_INVOKED', error: notice };
+    }
+
+    await setLiveTranslateSession({
+      sourceMode: 'cc-active',
+      fallbackNotice: `Audio fallback unavailable: ${message}`
+    });
+    await appendActivityLog('warning', `Live Translate audio fallback error: ${message}`, course?.name || '');
+    notifyUiStateChanged();
+    return { ok: false, error: message };
+  }
+}
+
+async function maybeActivateLiveTranslateAudioFallback() {
+  clearLiveTranslateProbeTimer();
+  const session = await getLiveTranslateSession();
+  if (session.state !== 'running' || !session.audioFallbackEnabled || session.lastCaptionAt) {
+    return;
+  }
+
+  const recSession = await getRecordingSession();
+  if (recSession.state !== 'idle') {
+    await setLiveTranslateSession({
+      sourceMode: 'audio-paused-conflict',
+      fallbackNotice:
+        'Audio fallback paused while Meeting/Tab Audio Recording is active (CC still watching).'
+    });
+    notifyUiStateChanged();
+    return;
+  }
+
+  const [settings, testMode] = await Promise.all([getLocalSettings(), getTestMode()]);
+  const hasApiKey = Boolean(String(settings.geminiApiKey || '').trim());
+  const mockGeminiReady = Boolean(testMode.enabled && testMode.simulateGemini200);
+
+  if (settings.forceDriveOcrMode) {
+    await setLiveTranslateSession({
+      sourceMode: 'cc-no-api-key',
+      fallbackNotice:
+        'No captions detected and Force Drive OCR Mode is active — audio fallback disabled ($0 mode).'
+    });
+    notifyUiStateChanged();
+    return;
+  }
+
+  if (!hasApiKey && !mockGeminiReady) {
+    await setLiveTranslateSession({
+      sourceMode: 'cc-no-api-key',
+      fallbackNotice:
+        'No captions detected. Add a Gemini API key in Settings to enable 18s Audio Fallback.'
+    });
+    notifyUiStateChanged();
+    return;
+  }
+
+  await startLiveTranslateAudioStream(session);
+}
+
+async function pauseLiveTranslateAudioForRecording() {
+  const ltSession = await getLiveTranslateSession();
+  if (
+    ltSession.state === 'running' &&
+    (liveTranslateAudioStreamActive ||
+      ltSession.sourceMode === 'audio-fallback' ||
+      ltSession.sourceMode === 'cc-probing')
+  ) {
+    clearLiveTranslateProbeTimer();
+    await stopLiveTranslateAudioStream({ closeOffscreen: false });
+    await setLiveTranslateSession({
+      sourceMode: 'audio-paused-conflict',
+      fallbackNotice:
+        'Audio fallback paused while Meeting/Tab Audio Recording is active (CC still watching).'
+    });
+    notifyUiStateChanged();
+  }
+}
+
+async function maybeResumeLiveTranslateAudioAfterRecording() {
+  const ltSession = await getLiveTranslateSession();
+  if (
+    ltSession.state === 'running' &&
+    ltSession.sourceMode === 'audio-paused-conflict' &&
+    ltSession.audioFallbackEnabled &&
+    activeSidePanelPorts.size > 0
+  ) {
+    clearLiveTranslateProbeTimer();
+    await setLiveTranslateSession({
+      sourceMode: 'cc-probing',
+      fallbackNotice: null
+    });
+    notifyUiStateChanged();
+    liveTranslateProbeTimer = setTimeout(() => {
+      maybeActivateLiveTranslateAudioFallback().catch(() => {});
+    }, CC_PROBE_UNAVAILABLE_MS);
+  }
+}
+
+async function markLiveTranslateCaptionsDetected({ forceWrite = false } = {}) {
+  clearLiveTranslateProbeTimer();
+  const session = await getLiveTranslateSession();
+  if (session.state !== 'running') return;
+
+  const wasFallback =
+    liveTranslateAudioStreamActive ||
+    session.sourceMode === 'audio-fallback' ||
+    session.sourceMode === 'cc-probing' ||
+    session.sourceMode === 'audio-needs-invocation' ||
+    session.sourceMode === 'cc-no-api-key';
+
+  if (liveTranslateAudioStreamActive || session.sourceMode === 'audio-fallback') {
+    await stopLiveTranslateAudioStream({ closeOffscreen: true });
+  }
+
+  const nowMs = Date.now();
+  if (!forceWrite && !wasFallback && nowMs - lastInterimSessionWriteAt < 3000) {
+    return;
+  }
+  lastInterimSessionWriteAt = nowMs;
+
+  await setLiveTranslateSession({
+    lastCaptionAt: new Date().toISOString(),
+    sourceMode: 'cc-active',
+    fallbackNotice: null
+  });
+
+  if (wasFallback) {
+    await refreshExtensionBadge();
+    notifyUiStateChanged();
+  }
+}
+
+async function runSingleLiveTranslateAudioChunk() {
+  if (liveTranslateAudioChunkBusy || !liveTranslateAudioStreamActive) return;
+  const session = await getLiveTranslateSession();
+  if (
+    session.state !== 'running' ||
+    session.sourceMode !== 'audio-fallback' ||
+    !session.audioFallbackEnabled ||
+    !session.tabId
+  ) {
     return;
   }
 
@@ -1718,32 +2015,51 @@ async function runSingleLiveTranslateAudioChunk() {
 
   liveTranslateAudioChunkBusy = true;
   try {
+    const inRateLimitCooldown = Date.now() < liveTranslateRateLimitUntil;
+    const flushResp = await chrome.runtime
+      .sendMessage({
+        target: 'offscreen',
+        type: 'OFFSCREEN_FLUSH_LT_AUDIO_CHUNK',
+        restart: true
+      })
+      .catch(() => null);
+
+    if (!flushResp?.ok) return;
+
+    if (inRateLimitCooldown) {
+      return;
+    }
+
+    if (flushResp.skippedSilence) {
+      const latest = await getLiveTranslateSession();
+      if (latest.state === 'running' && latest.sourceMode === 'audio-fallback') {
+        await setLiveTranslateSession({
+          silentChunksSkipped: (latest.silentChunksSkipped || 0) + 1
+        });
+        notifyUiStateChanged();
+      }
+      return;
+    }
+
+    if (!flushResp.base64Audio) return;
+
     const courses = await getCourses();
     const course = courses.find((c) => c.id === session.courseId) || (await resolveActiveCourse());
-    const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: session.tabId });
-    if (!streamId) return;
 
-    await ensureOffscreenDocument();
-    const startResp = await chrome.runtime.sendMessage({
-      target: 'offscreen',
-      type: 'OFFSCREEN_START_CAPTURE',
-      streamId
-    });
-    if (!startResp?.ok) return;
-
-    await new Promise((r) => setTimeout(r, 15000));
-    const latestSession = await getLiveTranslateSession();
-    const stopResp = await chrome.runtime
-      .sendMessage({ target: 'offscreen', type: 'OFFSCREEN_STOP_CAPTURE' })
-      .catch(() => null);
-    await closeOffscreenIfOpen().catch(() => {});
-
-    if (latestSession.state !== 'running' || !stopResp?.ok || !stopResp.base64Audio) return;
-
-    const lines = await transcribeAndTranslateAudioChunk(stopResp.base64Audio, stopResp.mimeType, {
+    const lines = await transcribeAndTranslateAudioChunk(flushResp.base64Audio, flushResp.mimeType, {
       courseName: course?.name || 'Meeting',
-      meetingTitle: session.meetingTitle || 'Meeting'
+      meetingTitle: session.meetingTitle || 'Meeting',
+      transcribeOnly: session.engine === 'on-device'
     });
+
+    const latestSession = await getLiveTranslateSession();
+    if (latestSession.state !== 'running') return;
+
+    await setLiveTranslateSession({
+      audioChunksSent: (latestSession.audioChunksSent || 0) + 1,
+      fallbackNotice: null
+    });
+
     for (const line of lines) {
       await appendLiveTranslateEntry({
         id: `lt-aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1757,11 +2073,24 @@ async function runSingleLiveTranslateAudioChunk() {
         zhHant: line.zhHant
       });
     }
-    if (lines.length > 0) {
-      notifyUiStateChanged();
+    notifyUiStateChanged();
+  } catch (err) {
+    if (err instanceof GeminiFallbackError) {
+      if (err.code === 'HTTP_429') {
+        liveTranslateRateLimitUntil = Date.now() + LIVE_TRANSLATE_RATE_LIMIT_COOLDOWN_MS;
+        await setLiveTranslateSession({
+          fallbackNotice: 'Gemini rate limit reached — pausing audio fallback requests for 60s.'
+        });
+        notifyUiStateChanged();
+      } else if (err.code === 'NO_API_KEY' || err.code === 'FORCE_DRIVE_OCR') {
+        await stopLiveTranslateAudioStream({ closeOffscreen: true });
+        await setLiveTranslateSession({
+          sourceMode: 'cc-no-api-key',
+          fallbackNotice: err.message
+        });
+        notifyUiStateChanged();
+      }
     }
-  } catch {
-    await closeOffscreenIfOpen().catch(() => {});
   } finally {
     liveTranslateAudioChunkBusy = false;
   }
@@ -1773,7 +2102,7 @@ async function handleStartLiveTranslate({
   platform = null,
   engine = 'on-device',
   exportMode = 'bilingual',
-  audioFallbackEnabled = false,
+  audioFallbackEnabled = true,
   clearPrevious = true
 } = {}) {
   const current = await getLiveTranslateSession();
@@ -1799,22 +2128,41 @@ async function handleStartLiveTranslate({
 
   const detectedPlatform = platform || detectMeetingPlatform(tab.url);
   const meetingCtx = deriveMeetingContext(tab.url, tab.title || '', meetingTitle, detectedPlatform);
+  const preferAllFrames = isKnownMeetingPlatformId(detectedPlatform?.id);
 
   if (clearPrevious !== false) {
     await clearLiveTranslateBuffer();
   }
 
   try {
-    const injections = await chrome.scripting.executeScript({
-      target: { tabId: tab.id, allFrames: true },
+    const { injections, usedAllFrames } = await executeCaptionScriptOnTab(tab.id, {
       func: startMeetingCaptionWatcher,
-      args: [detectedPlatform?.id || null, { liveTranslate: true }]
+      args: [detectedPlatform?.id || null, { liveTranslate: true }],
+      preferAllFrames,
+      timeoutMs: 8000
     });
     const frameResults = (injections || []).map((entry) => entry?.result).filter(Boolean);
     const started = frameResults.find((r) => r.ok) || frameResults[0];
     if (!started?.ok) {
       throw new Error(started?.error || 'Could not initialize Live Translate caption observer.');
     }
+
+    const ccStatuses = frameResults.map((r) => r.ccStatus).filter(Boolean);
+    const ccStatus = ccStatuses.includes('already-on')
+      ? 'already-on'
+      : ccStatuses.includes('auto-enabled')
+        ? 'auto-enabled'
+        : 'unavailable';
+    const hasInitialLines = frameResults.some((r) => (r.initialLines || 0) > 0);
+    const initialSourceMode = hasInitialLines
+      ? 'cc-active'
+      : audioFallbackEnabled
+        ? 'cc-probing'
+        : 'cc-active';
+
+    clearLiveTranslateProbeTimer();
+    await stopLiveTranslateAudioStream({ closeOffscreen: true });
+    liveTranslateRateLimitUntil = 0;
 
     await setLiveTranslateSession({
       state: 'running',
@@ -1826,26 +2174,34 @@ async function handleStartLiveTranslate({
       engine: engine === 'gemini-batch' ? 'gemini-batch' : 'on-device',
       exportMode: exportMode === 'zh-only' ? 'zh-only' : 'bilingual',
       audioFallbackEnabled: Boolean(audioFallbackEnabled),
-      lastCaptionAt: null
+      lastCaptionAt: hasInitialLines ? new Date().toISOString() : null,
+      ccStatus,
+      sourceMode: initialSourceMode,
+      silentChunksSkipped: 0,
+      audioChunksSent: 0,
+      fallbackNotice: null,
+      injectedAllFrames: usedAllFrames
     });
 
     await refreshExtensionBadge();
 
-    stopLiveTranslateAudioFallbackLoop();
-    if (audioFallbackEnabled) {
-      liveTranslateAudioFallbackTimer = setInterval(() => {
-        runSingleLiveTranslateAudioChunk().catch(() => {});
-      }, 20000);
+    if (initialSourceMode === 'cc-probing') {
+      const probeMs = ccStatus === 'unavailable' ? CC_PROBE_UNAVAILABLE_MS : CC_PROBE_GRACE_MS;
+      liveTranslateProbeTimer = setTimeout(() => {
+        maybeActivateLiveTranslateAudioFallback().catch(() => {});
+      }, probeMs);
     }
 
     await appendActivityLog(
       'info',
-      `Started Live Translate (EN -> 繁體中文, ${engine === 'gemini-batch' ? 'Gemini batch fallback' : 'on-device'}) for "${meetingCtx.meetingTitle}".`,
+      `Started Live Translate (EN -> 繁體中文, ${engine === 'gemini-batch' ? 'Gemini batch fallback' : 'on-device'}, CC: ${ccStatus}) for "${meetingCtx.meetingTitle}".`,
       course.name
     );
     notifyUiStateChanged();
     return {
       ok: true,
+      ccStatus,
+      sourceMode: initialSourceMode,
       platform: meetingCtx.platformLabel,
       meetingTitle: meetingCtx.meetingTitle
     };
@@ -1857,12 +2213,22 @@ async function handleStartLiveTranslate({
   }
 }
 
-async function handleStopLiveTranslate() {
+async function handleStopLiveTranslate({ reason = 'user' } = {}) {
   const session = await getLiveTranslateSession();
-  stopLiveTranslateAudioFallbackLoop();
+  clearLiveTranslateProbeTimer();
+  await stopLiveTranslateAudioStream({ closeOffscreen: true });
 
   if (session.state !== 'running') {
-    // Keep buffer intact even if already stopped
+    await setLiveTranslateSession({
+      state: 'idle',
+      tabId: null,
+      startedAt: null,
+      sourceMode: 'idle',
+      ccStatus: null,
+      fallbackNotice: null,
+      injectedAllFrames: false
+    });
+    await refreshExtensionBadge();
     return { ok: true, bufferCount: (await getLiveTranslateBuffer()).length };
   }
 
@@ -1871,9 +2237,14 @@ async function handleStopLiveTranslate() {
 
   if (session.tabId) {
     try {
-      const injections = await chrome.scripting.executeScript({
-        target: { tabId: session.tabId, allFrames: true },
-        func: stopAndCollectMeetingCaptions
+      const preferAllFrames =
+        typeof session.injectedAllFrames === 'boolean'
+          ? session.injectedAllFrames
+          : isKnownMeetingPlatformId(session.platform?.id);
+      const { injections } = await executeCaptionScriptOnTab(session.tabId, {
+        func: stopAndCollectMeetingCaptions,
+        preferAllFrames,
+        timeoutMs: 5000
       });
       // Capture any remaining uncommitted text if caption watcher held entries that were not committed yet
       for (const inj of injections || []) {
@@ -1901,16 +2272,21 @@ async function handleStopLiveTranslate() {
   await setLiveTranslateSession({
     state: 'idle',
     tabId: null,
-    startedAt: null
+    startedAt: null,
+    sourceMode: 'idle',
+    ccStatus: null,
+    fallbackNotice: null,
+    injectedAllFrames: false
   });
   await refreshExtensionBadge();
 
   const buffer = await getLiveTranslateBuffer();
   const courses = await getCourses();
   const course = courses.find((c) => c.id === session.courseId) || (await resolveActiveCourse());
+  const reasonSuffix = reason && reason !== 'user' ? ` (${reason})` : '';
   await appendActivityLog(
     'info',
-    `Stopped Live Translate — ${buffer.length} line(s) retained safely in buffer for .txt export.`,
+    `Stopped Live Translate${reasonSuffix} — ${buffer.length} line(s) retained safely in buffer for .txt export.`,
     course?.name || ''
   );
   notifyUiStateChanged();
@@ -2452,6 +2828,33 @@ chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
   }
 });
 
+chrome.tabs.onRemoved.addListener(async (closedTabId) => {
+  try {
+    const ltSession = await getLiveTranslateSession();
+    if (ltSession.state === 'running' && ltSession.tabId === closedTabId) {
+      await handleStopLiveTranslate({ reason: 'tab-closed' });
+    }
+  } catch {
+    // ignore tab close cleanup errors
+  }
+});
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port?.name !== 'cpd-sidepanel') return;
+  activeSidePanelPorts.add(port);
+  port.onDisconnect.addListener(() => {
+    activeSidePanelPorts.delete(port);
+    if (activeSidePanelPorts.size === 0) {
+      (async () => {
+        const ltSession = await getLiveTranslateSession();
+        if (ltSession.state === 'running' || liveTranslateAudioStreamActive) {
+          await handleStopLiveTranslate({ reason: 'sidepanel-closed' });
+        }
+      })().catch(() => {});
+    }
+  });
+});
+
 chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
   // Synchronous fast-path: preserve exact Courses/<Course>/<file> path for extension-initiated
   // blob:/data: downloads (bare suggest() causes Chrome to discard filename and save as UUID in Downloads root)
@@ -2700,15 +3103,41 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             platform: message.platform || null,
             engine: message.engine || 'on-device',
             exportMode: message.exportMode || 'bilingual',
-            audioFallbackEnabled: Boolean(message.audioFallbackEnabled),
+            audioFallbackEnabled: message.audioFallbackEnabled !== false,
             clearPrevious: message.clearPrevious !== false
           });
           sendResponse({ ...res, state: await buildUiStateSnapshot() });
           break;
         }
         case 'STOP_LIVE_TRANSLATE': {
-          const res = await handleStopLiveTranslate();
+          const res = await handleStopLiveTranslate({ reason: 'user' });
           sendResponse({ ...res, state: await buildUiStateSnapshot() });
+          break;
+        }
+        case 'SET_LIVE_TRANSLATE_AUDIO_FALLBACK': {
+          const enabled = Boolean(message.audioFallbackEnabled);
+          await setLiveTranslateSession({ audioFallbackEnabled: enabled });
+          notifyUiStateChanged();
+          sendResponse({ ok: true, state: await buildUiStateSnapshot() });
+          break;
+        }
+        case 'OFFSCREEN_LT_AUDIO_TRACK_ENDED': {
+          await stopLiveTranslateAudioStream({ closeOffscreen: true });
+          const ltSession = await getLiveTranslateSession();
+          if (ltSession.state === 'running') {
+            await setLiveTranslateSession({
+              sourceMode: 'cc-active',
+              fallbackNotice: 'Tab audio stream ended — still watching for captions.'
+            });
+            await refreshExtensionBadge();
+            notifyUiStateChanged();
+          }
+          sendResponse({ ok: true });
+          break;
+        }
+        case 'MEETING_TRANSLATE_INTERIM': {
+          await markLiveTranslateCaptionsDetected({ forceWrite: false });
+          sendResponse({ ok: true });
           break;
         }
         case 'MEETING_TRANSLATE_COMMIT': {
@@ -2722,7 +3151,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             en: entry.en,
             zhHant: entry.zhHant || ''
           });
-          await setLiveTranslateSession({ lastCaptionAt: new Date().toISOString() });
+          await markLiveTranslateCaptionsDetected({ forceWrite: true });
           notifyUiStateChanged();
           sendResponse({ ok: true, count: nextBuffer.length });
           break;
