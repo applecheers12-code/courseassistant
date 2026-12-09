@@ -30,6 +30,8 @@
     "activeTab",
     "scripting",
     "storage",
+    "unlimitedStorage",
+    "alarms",
     "tabs",
     "tabCapture",
     "desktopCapture",
@@ -39,6 +41,14 @@
   ],
   "host_permissions": [
     "<all_urls>"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content-tier1b-captions.js"],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
   ],
   "commands": {
     "capture-screen": {

@@ -39,6 +39,17 @@ import {
   formatTranslatedTxt
 } from './lib/translator.js';
 import {
+  clearAllCaptures,
+  completeCaptureAndPurgeBlob,
+  computeBackoffDelayMs,
+  deleteCapture,
+  enqueueCapture,
+  getCaptureById,
+  listCaptureMetadata,
+  recoverStuckProcessingCaptures,
+  updateCapture
+} from './lib/capture-queue.js';
+import {
   mountLiveTranslateOverlay,
   resolveOverlayPlatform
 } from './lib/live-translate-overlay.js';
@@ -76,6 +87,8 @@ import {
   getScreenRecordingSession,
   getTabOverrides,
   getTestMode,
+  getTier1bCaptionSession,
+  resetTier1bCaptionSession,
   saveLiveTranslateOverlayPrefs,
   saveLocalSettings,
   setBanner,
@@ -86,6 +99,7 @@ import {
   setScreenRecordingSession,
   setTabOverride,
   setTestMode,
+  setTier1bCaptionSession,
   updateCourse,
   updateCourseLectureState,
   updateLiveTranslateEntries,
@@ -555,11 +569,12 @@ async function closeOffscreenIfOpen({ force = false } = {}) {
 }
 
 async function refreshExtensionBadge() {
-  const [recSession, screenSession, ccSession, translateSession] = await Promise.all([
+  const [recSession, screenSession, ccSession, translateSession, tier1bSession] = await Promise.all([
     getRecordingSession(),
     getScreenRecordingSession(),
     getMeetingCcSession(),
-    getLiveTranslateSession()
+    getLiveTranslateSession(),
+    getTier1bCaptionSession()
   ]);
 
   if (recSession.state === 'recording' || screenSession.state === 'recording') {
@@ -568,7 +583,7 @@ async function refreshExtensionBadge() {
   } else if (translateSession.state === 'running') {
     await chrome.action.setBadgeText({ text: 'TR' }).catch(() => {});
     await chrome.action.setBadgeBackgroundColor({ color: '#2563EB' }).catch(() => {});
-  } else if (ccSession.state === 'watching') {
+  } else if (ccSession.state === 'watching' || tier1bSession.state === 'watching') {
     await chrome.action.setBadgeText({ text: 'CC' }).catch(() => {});
     await chrome.action.setBadgeBackgroundColor({ color: '#059669' }).catch(() => {});
   } else {
@@ -689,6 +704,17 @@ async function handleScrapeCaptions(targetTab = null) {
   const tab = targetTab || (await getCurrentActiveTab());
   if (!tab?.id || !isRoutableTabUrl(tab.url)) {
     return { ok: false, error: 'Switch to a course video tab (http/https/file) before extracting captions.' };
+  }
+
+  const existingTier1b = await getTier1bCaptionSession();
+  if (existingTier1b.state === 'watching') {
+    if (existingTier1b.tabId === tab.id) {
+      return handleStopTier1bCaptions({ reason: 'toggle' });
+    }
+    return {
+      ok: false,
+      error: 'Live DOM Caption observer is already active on another tab. Stop it before starting a new capture.'
+    };
   }
 
   const { lectureKey, lectureTitle } = deriveLectureContext(tab.url, tab.title, course.name);
@@ -814,6 +840,12 @@ async function handleScrapeCaptions(targetTab = null) {
       return { ok: true, tier: 1, scraped, syncResult };
     }
 
+    // Tier 1B: Check for live on-screen DOM caption overlays (Zoom, Meet, Teams, aria-live)
+    const tier1bRes = await startTier1bDomCaptions(tab, course, { lectureKey, lectureTitle });
+    if (tier1bRes?.ok) {
+      return tier1bRes;
+    }
+
     const reason =
       scraped?.reason ||
       (anyVideoFound
@@ -846,6 +878,221 @@ async function handleScrapeCaptions(targetTab = null) {
     notifyUiStateChanged();
     return { ok: false, tier: 1, captionsUnavailable: true, reason };
   }
+}
+
+function appendTier1bUniqueLine(lines, rawText, timestamp) {
+  const clean = String(rawText || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return { lines, added: false };
+  const last = lines[lines.length - 1];
+  if (last && last.text.toLowerCase() === clean.toLowerCase()) {
+    return { lines, added: false };
+  }
+  const next = [
+    ...lines,
+    {
+      timestamp: timestamp || new Date().toISOString(),
+      text: clean
+    }
+  ].slice(-5000);
+  return { lines: next, added: true };
+}
+
+function formatTier1bTranscriptMarkdown(lines) {
+  return (lines || [])
+    .map((entry) => {
+      const t = entry?.timestamp
+        ? new Date(entry.timestamp).toLocaleTimeString([], {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit'
+          })
+        : '';
+      return t ? `- **${t}** ${entry.text}` : `- ${entry.text}`;
+    })
+    .join('\n');
+}
+
+/**
+ * Tier 1B Start: Attach live DOM MutationObserver across all frames on Zoom/Meet/Teams/aria-live overlays.
+ */
+async function startTier1bDomCaptions(tab, course, { lectureKey, lectureTitle }) {
+  const sessionId = `t1b-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: true },
+      files: ['content-tier1b-captions.js']
+    }).catch(() => {});
+
+    const injections = await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: true },
+      func: (sid) => window.__cpdTier1bCaptions?.probeAndStart?.(sid) || { found: false },
+      args: [sessionId]
+    });
+
+    const matches = (injections || [])
+      .filter((entry) => entry?.result?.found)
+      .map((entry) => ({
+        frameId: entry.frameId,
+        ...entry.result
+      }));
+
+    if (matches.length === 0) {
+      return { ok: false, found: false };
+    }
+
+    const tierWeight = { zoom: 3, meeting: 2, 'aria-live': 1 };
+    matches.sort((a, b) => {
+      const wDiff = (tierWeight[b.tier] || 0) - (tierWeight[a.tier] || 0);
+      if (wDiff !== 0) return wDiff;
+      return (b.initialText ? 1 : 0) - (a.initialText ? 1 : 0);
+    });
+    const winner = matches[0];
+
+    const extraFrameIds = matches
+      .slice(1)
+      .map((m) => m.frameId)
+      .filter((fid) => typeof fid === 'number' && fid !== winner.frameId);
+    if (extraFrameIds.length > 0) {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id, frameIds: extraFrameIds },
+        func: () => window.__cpdTier1bCaptions?.stop?.({ flush: false }) || null
+      }).catch(() => {});
+    }
+
+    await setBanner('captionFallback', null);
+    await setBanner('tabInvocationNeeded', null);
+    await setPendingForceTranscriptKey(null);
+
+    await setTier1bCaptionSession({
+      state: 'watching',
+      sessionId,
+      tabId: tab.id,
+      courseId: course.id,
+      startedAt: new Date().toISOString(),
+      lectureKey,
+      lectureTitle,
+      pageUrl: tab.url || '',
+      pageTitle: tab.title || 'Active Tab',
+      selector: winner.selector || 'live-caption-dom',
+      lineCount: 0,
+      lines: []
+    });
+
+    await refreshExtensionBadge();
+    await appendActivityLog(
+      'success',
+      `Tier 1B Live DOM Captions active (${winner.selector}). Streaming on-screen captions into "${course.name}"...`,
+      course.name
+    );
+    notifyUiStateChanged();
+    return {
+      ok: true,
+      tier: '1b',
+      watching: true,
+      sessionId,
+      selector: winner.selector
+    };
+  } catch (err) {
+    console.warn('[CPD Tier 1B] startTier1bDomCaptions error:', err);
+    return { ok: false, found: false, error: err?.message || String(err) };
+  }
+}
+
+async function handleTier1bCaptionLine(message) {
+  const session = await getTier1bCaptionSession();
+  if (session.state !== 'watching' || !message?.sessionId || session.sessionId !== message.sessionId) {
+    return { ok: false, ignored: true };
+  }
+
+  const { lines, added } = appendTier1bUniqueLine(
+    Array.isArray(session.lines) ? session.lines : [],
+    message.text,
+    message.timestamp
+  );
+  if (!added) {
+    return { ok: true, duplicate: true, lineCount: lines.length };
+  }
+
+  await setTier1bCaptionSession({
+    lines,
+    lineCount: lines.length
+  });
+  notifyUiStateChanged();
+  return { ok: true, lineCount: lines.length };
+}
+
+async function handleStopTier1bCaptions({ reason = 'user-stop' } = {}) {
+  const session = await getTier1bCaptionSession();
+  if (session.state !== 'watching') {
+    return { ok: true, alreadyStopped: true };
+  }
+
+  await setTier1bCaptionSession({ state: 'stopping' });
+
+  let lines = Array.isArray(session.lines) ? [...session.lines] : [];
+  if (session.tabId) {
+    try {
+      const stopResults = await chrome.scripting.executeScript({
+        target: { tabId: session.tabId, allFrames: true },
+        func: () => window.__cpdTier1bCaptions?.stop?.({ flush: true }) || null
+      });
+      for (const entry of stopResults || []) {
+        const flushed = entry?.result?.flushedText;
+        if (flushed) {
+          lines = appendTier1bUniqueLine(lines, flushed, new Date().toISOString()).lines;
+        }
+      }
+    } catch {
+      // Tab may already be closed
+    }
+  }
+
+  await resetTier1bCaptionSession();
+  await refreshExtensionBadge();
+
+  const courses = await getCourses();
+  const course = courses.find((c) => c.id === session.courseId) || (await resolveActiveCourse());
+
+  if (course && lines.length > 0) {
+    const markdownBody = formatTier1bTranscriptMarkdown(lines);
+    const syncResult = await appendAndSyncCourseMarkdown(
+      course,
+      `Video Transcript (Live DOM Captions · ${lines.length} lines)`,
+      markdownBody,
+      {
+        lectureKey: session.lectureKey,
+        lectureTitle: session.lectureTitle,
+        pageUrl: session.pageUrl || ''
+      }
+    );
+
+    if (session.lectureKey) {
+      const lectureState = await getCourseLectureState(course.id);
+      const updatedKeys = lectureState.capturedTranscriptKeys.includes(session.lectureKey)
+        ? lectureState.capturedTranscriptKeys
+        : [...lectureState.capturedTranscriptKeys, session.lectureKey];
+      await updateCourseLectureState(course.id, { capturedTranscriptKeys: updatedKeys });
+    }
+
+    await appendActivityLog(
+      'success',
+      `Saved ${lines.length} live DOM caption lines (${reason})${syncResult.docSynced ? ' -> Google Doc' : ''}${syncResult.notebookSynced ? ' & Consolidated NotebookLM' : ''}.`,
+      course.name
+    );
+    notifyUiStateChanged();
+    return { ok: true, tier: '1b', saved: true, lineCount: lines.length, syncResult };
+  }
+
+  if (course) {
+    await appendActivityLog(
+      'info',
+      `Stopped Live DOM Captions (${reason}) with 0 caption lines captured.`,
+      course.name
+    );
+  }
+  notifyUiStateChanged();
+  return { ok: true, tier: '1b', saved: false, lineCount: 0 };
 }
 
 /**
@@ -2031,6 +2278,7 @@ async function startLiveTranslateAudioStream(session) {
       `No captions detected — switched Live Translate to 18s Audio Fallback (API, silent chunks skipped locally) for "${session.meetingTitle || 'tab'}".`,
       course?.name || ''
     );
+    await pushOverlayStateToTab();
     notifyUiStateChanged();
     return { ok: true };
   } catch (err) {
@@ -2048,6 +2296,7 @@ async function startLiveTranslateAudioStream(session) {
         fallbackNotice: notice
       });
       await appendActivityLog('warning', notice, course?.name || '');
+      await pushOverlayStateToTab();
       notifyUiStateChanged();
       return { ok: false, code: 'TAB_NOT_INVOKED', error: notice };
     }
@@ -2057,6 +2306,7 @@ async function startLiveTranslateAudioStream(session) {
       fallbackNotice: `Audio fallback unavailable: ${message}`
     });
     await appendActivityLog('warning', `Live Translate audio fallback error: ${message}`, course?.name || '');
+    await pushOverlayStateToTab();
     notifyUiStateChanged();
     return { ok: false, error: message };
   }
@@ -2267,6 +2517,8 @@ async function runSingleLiveTranslateAudioChunk() {
         await setLiveTranslateSession({
           fallbackNotice: 'Gemini rate limit reached — pausing audio fallback requests for 60s.'
         });
+        await appendActivityLog('warning', 'Live Translate audio fallback paused for 60s (HTTP 429).');
+        await pushOverlayStateToTab();
         notifyUiStateChanged();
       } else if (err.code === 'NO_API_KEY' || err.code === 'FORCE_DRIVE_OCR') {
         await stopLiveTranslateAudioStream({ closeOffscreen: true });
@@ -2274,8 +2526,21 @@ async function runSingleLiveTranslateAudioChunk() {
           sourceMode: 'cc-no-api-key',
           fallbackNotice: err.message
         });
+        await pushOverlayStateToTab();
+        notifyUiStateChanged();
+      } else {
+        const busyNotice = `Gemini audio fallback temporarily unavailable (${err.code}) — retrying next 18s chunk.`;
+        await setLiveTranslateSession({ fallbackNotice: busyNotice });
+        await appendActivityLog('warning', busyNotice);
+        await pushOverlayStateToTab();
         notifyUiStateChanged();
       }
+    } else {
+      const errMsg = `Audio fallback chunk failed: ${err?.message || String(err)}`;
+      await setLiveTranslateSession({ fallbackNotice: errMsg });
+      await appendActivityLog('warning', errMsg);
+      await pushOverlayStateToTab();
+      notifyUiStateChanged();
     }
   } finally {
     liveTranslateAudioChunkBusy = false;
@@ -2323,7 +2588,8 @@ async function handleStartLiveTranslate({
 
   const detectedPlatform = platform || detectMeetingPlatform(tab.url);
   const meetingCtx = deriveMeetingContext(tab.url, tab.title || '', meetingTitle, detectedPlatform);
-  const preferAllFrames = isKnownMeetingPlatformId(detectedPlatform?.id);
+  // Inject caption watcher across all same-tab iframes on LMS/meeting pages (YouTube stays top-frame)
+  const preferAllFrames = detectedPlatform?.id !== 'youtube';
 
   if (clearPrevious !== false) {
     await clearLiveTranslateBuffer();
@@ -2582,8 +2848,236 @@ async function handleExportLiveTranslateTxt({ mode = null } = {}) {
   };
 }
 
+const CAPTURE_RETRY_ALARM_NAME = 'cpd-capture-queue-retry';
+const CAPTURE_MIN_GAP_MS = 550;
+const CAPTURE_24H_FALLBACK_MS = 24 * 60 * 60 * 1000;
+const SW_KEEPALIVE_INTERVAL_MS = 20000;
+
+let captureSeq = 0;
+let lastCaptureCompletedAt = 0;
+let captureSerializerChain = Promise.resolve();
+let captureQueueBusy = false;
+let activeCaptureQueuePromise = null;
+let captureQueuePendingRescan = { active: false, manual: false };
+
+function notifyCaptureQueueUpdated() {
+  try {
+    Promise.resolve(chrome.runtime.sendMessage({ type: 'CAPTURE_QUEUE_UPDATED' })).catch(() => {});
+  } catch {
+    // ignore when no UI surface is open
+  }
+  notifyUiStateChanged();
+}
+
+async function withServiceWorkerKeepalive(asyncFn) {
+  const timerId = setInterval(() => {
+    chrome.storage?.local?.get?.('localSettings').catch(() => {});
+  }, SW_KEEPALIVE_INTERVAL_MS);
+  try {
+    return await asyncFn();
+  } finally {
+    clearInterval(timerId);
+  }
+}
+
+async function captureTabPngSerialized(windowId) {
+  const run = async () => {
+    const testMode = await getTestMode().catch(() => ({ enabled: false }));
+    const minGapMs = testMode?.enabled && !testMode?.enforceCapturePace ? 0 : CAPTURE_MIN_GAP_MS;
+    const elapsed = Date.now() - lastCaptureCompletedAt;
+    if (minGapMs > 0 && elapsed < minGapMs) {
+      await new Promise((r) => setTimeout(r, minGapMs - elapsed));
+    }
+
+    try {
+      const dataUrl = await chrome.tabs.captureVisibleTab(windowId, { format: 'png' });
+      lastCaptureCompletedAt = Date.now();
+      return dataUrl;
+    } catch (err) {
+      if (/MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND|quota/i.test(err?.message || '')) {
+        const retryWaitMs = testMode?.enabled && !testMode?.enforceCapturePace ? 25 : 600;
+        await new Promise((r) => setTimeout(r, retryWaitMs));
+        const retryUrl = await chrome.tabs.captureVisibleTab(windowId, { format: 'png' });
+        lastCaptureCompletedAt = Date.now();
+        return retryUrl;
+      }
+      throw err;
+    }
+  };
+
+  const next = captureSerializerChain.then(run, run);
+  captureSerializerChain = next.catch(() => {});
+  return next;
+}
+
+async function syncCaptureQueueAlarm() {
+  if (!chrome.alarms?.create) return;
+  try {
+    const [settings, items] = await Promise.all([
+      getLocalSettings(),
+      listCaptureMetadata({ includeCompleted: false })
+    ]);
+    if (settings.captureQueueMode !== 'auto-process') {
+      await chrome.alarms.clear(CAPTURE_RETRY_ALARM_NAME).catch(() => {});
+      return;
+    }
+    const retryTimes = items
+      .filter((it) => it.status === 'queued' && it.nextRetryAt)
+      .map((it) => Date.parse(it.nextRetryAt))
+      .filter((ms) => Number.isFinite(ms));
+
+    if (retryTimes.length === 0) {
+      await chrome.alarms.clear(CAPTURE_RETRY_ALARM_NAME).catch(() => {});
+      return;
+    }
+
+    const earliest = Math.min(...retryTimes);
+    await chrome.alarms.create(CAPTURE_RETRY_ALARM_NAME, {
+      when: Math.max(Date.now() + 1000, earliest)
+    });
+  } catch {
+    // ignore alarm scheduling errors
+  }
+}
+
+async function runDriveOcrForCaptureItem(item, base64Png, course, reasonCode = 'MANUAL_DRIVE_OCR') {
+  const pngBuffer = base64ToArrayBuffer(base64Png);
+  const pngFilename = `slide-capture-${Date.now()}.png`;
+  const dataUrl = `data:image/png;base64,${base64Png}`;
+  const cloudReady = await canCallGoogleWorkspace();
+
+  let ocrText = '';
+  let driveFile = null;
+  let notebookPngUploaded = false;
+  let localRelativePath = null;
+
+  if (cloudReady) {
+    if (course.driveFolderId) {
+      driveFile = await uploadFileToCourseFolder(
+        course.driveFolderId,
+        pngFilename,
+        'image/png',
+        pngBuffer
+      );
+    }
+    if (course.notebookId) {
+      const nbUpload = await uploadBinarySourceToNotebook(
+        course.notebookId,
+        pngFilename,
+        'image/png',
+        pngBuffer
+      );
+      notebookPngUploaded = Boolean(nbUpload?.ok);
+    }
+    ocrText = await runDriveBuiltInOcr(pngBuffer, course.driveFolderId);
+  } else {
+    const safeCourse = sanitizeFolderName(course.name);
+    localRelativePath = `Courses/${safeCourse}/${pngFilename}`;
+    const downloadId = await downloadToCourseSubfolder({
+      url: dataUrl,
+      relativePath: localRelativePath
+    });
+    await addRecentDownload({
+      downloadId,
+      courseId: course.id,
+      courseName: course.name,
+      filename: pngFilename,
+      relativePath: localRelativePath,
+      url: dataUrl,
+      finalUrl: dataUrl,
+      mime: 'image/png',
+      timestamp: new Date().toISOString(),
+      syncedToDrive: false,
+      syncedToNotebook: false,
+      syncStatus: 'ready',
+      syncMessage: `Saved to Downloads/${localRelativePath}`
+    });
+    ocrText =
+      `Local Mode: Saved raw screenshot to Downloads/${localRelativePath}. ` +
+      `Sign in with Google to run Drive Built-in OCR automatically.`;
+  }
+
+  const pageTitle = item.pageTitle || 'Course Screen';
+  const pageUrl = item.pageUrl || '';
+  const { lectureKey: derivedKey, lectureTitle: derivedTitle } = deriveLectureContext(
+    pageUrl,
+    pageTitle,
+    course.name
+  );
+  const lectureKey = item.lectureKey || derivedKey;
+  const lectureTitle = item.lectureTitle || derivedTitle;
+  const lectureState = await getCourseLectureState(course.id);
+  const nextCaptureNum = (lectureState.screenCaptureCounts[lectureKey] || 0) + 1;
+
+  const fallbackMarkdown = [
+    `### Google Drive OCR Capture (${reasonCode})`,
+    `- Source Page: ${pageTitle} (${pageUrl})`,
+    driveFile?.webViewLink
+      ? `- Saved Raw PNG in Drive: [${pngFilename}](${driveFile.webViewLink})`
+      : `- Image File: \`${localRelativePath ? `Downloads/${localRelativePath}` : pngFilename}\``,
+    notebookPngUploaded ? `- Added raw PNG diagram directly to NotebookLM sources.` : '',
+    '',
+    '#### Extracted OCR Text',
+    ocrText
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  await updateCourseLectureState(course.id, {
+    screenCaptureCounts: { [lectureKey]: nextCaptureNum }
+  });
+
+  const syncResult = await appendAndSyncCourseMarkdown(
+    course,
+    `Screen Capture #${nextCaptureNum} (Drive OCR Fallback)`,
+    fallbackMarkdown,
+    {
+      lectureKey,
+      lectureTitle,
+      pageUrl
+    }
+  );
+
+  if (reasonCode !== 'MANUAL_DRIVE_OCR') {
+    const bannerMsg = getFallbackBannerMessage(reasonCode);
+    await setBanner('rateLimitFallback', {
+      visible: true,
+      message: bannerMsg,
+      reasonCode,
+      timestamp: new Date().toISOString()
+    });
+    await appendActivityLog(
+      'warning',
+      `${bannerMsg}${localRelativePath ? ` Saved to Downloads/${localRelativePath}.` : ''} (Reason: ${reasonCode})`,
+      course.name
+    );
+  } else {
+    await appendActivityLog(
+      'info',
+      `Processed slide via Google Drive OCR${localRelativePath ? ` -> Downloads/${localRelativePath}` : ''}.`,
+      course.name
+    );
+  }
+
+  await completeCaptureAndPurgeBlob(item.id, { processedMode: 'drive-ocr' });
+  notifyCaptureQueueUpdated();
+
+  return {
+    ok: true,
+    mode: 'drive-ocr-fallback',
+    reasonCode,
+    pngFilename,
+    driveFile,
+    notebookPngUploaded,
+    ocrText,
+    markdown: fallbackMarkdown,
+    syncResult
+  };
+}
+
 /**
- * Capture visible tab PNG -> Primary Gemini 3.8 Flash OR Mandatory 429 / No-Key / Force-$0 Drive OCR fallback.
+ * Instant Zero-Latency Capture: saves visible tab PNG Blob to IndexedDB immediately
+ * without blocking on Gemini or Drive OCR.
  */
 async function handleCaptureScreen(targetTab = null) {
   const course = await resolveActiveCourse();
@@ -2597,166 +3091,307 @@ async function handleCaptureScreen(targetTab = null) {
   }
 
   try {
-    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+    const dataUrl = await captureTabPngSerialized(tab.windowId);
     const base64Png = String(dataUrl || '').split(',')[1];
     if (!base64Png) {
       throw new Error('captureVisibleTab returned empty PNG data.');
     }
 
+    const pngBuffer = base64ToArrayBuffer(base64Png);
+    const imageBlob = new Blob([pngBuffer], { type: 'image/png' });
     const pageTitle = tab.title || 'Course Screen';
-    const { lectureKey, lectureTitle } = deriveLectureContext(tab.url || '', pageTitle, course.name);
-    const lectureState = await getCourseLectureState(course.id);
-    const nextCaptureNum = (lectureState.screenCaptureCounts[lectureKey] || 0) + 1;
+    const pageUrl = tab.url || '';
+    const { lectureKey, lectureTitle } = deriveLectureContext(pageUrl, pageTitle, course.name);
 
-    try {
-      const markdown = await analyzeScreenCapture(base64Png, {
-        courseName: course.name,
-        pageTitle
-      });
-      await setBanner('rateLimitFallback', null);
+    captureSeq += 1;
+    const captureId = `cap-${Date.now()}-${captureSeq}`;
+    const settings = await getLocalSettings();
+    const queueMode = settings.captureQueueMode === 'auto-process' ? 'auto-process' : 'capture-only';
 
-      await updateCourseLectureState(course.id, {
-        screenCaptureCounts: { [lectureKey]: nextCaptureNum }
-      });
+    const meta = await enqueueCapture({
+      id: captureId,
+      imageBlob,
+      courseId: course.id,
+      courseName: course.name,
+      lectureKey,
+      lectureTitle,
+      pageTitle,
+      pageUrl,
+      capturedAt: new Date().toISOString(),
+      status: 'queued',
+      retryCount: 0,
+      nextRetryAt: null
+    });
 
-      const syncResult = await appendAndSyncCourseMarkdown(
-        course,
-        `Screen Capture #${nextCaptureNum} (Gemini 3.8 Flash)`,
-        markdown,
-        {
-          lectureKey,
-          lectureTitle,
-          pageUrl: tab.url || ''
-        }
-      );
-      await appendActivityLog(
-        'success',
-        `Captured screen via Gemini 3.8 Flash${syncResult.docSynced ? ' -> Google Doc' : ''}${syncResult.notebookSynced ? ' & Consolidated NotebookLM' : ''}.`,
-        course.name
-      );
-      notifyUiStateChanged();
-      return { ok: true, mode: 'gemini', markdown, syncResult };
-    } catch (err) {
-      if (!(err instanceof GeminiFallbackError)) {
-        throw err;
-      }
+    await appendActivityLog(
+      'info',
+      `Screenshot saved to AI queue (${pageTitle}).`,
+      course.name
+    );
+    notifyCaptureQueueUpdated();
 
-      // Mandatory 429 / 503 / No-Key / Force-$0 Drive OCR + Direct Image Save Fallback
-      const bannerMsg = getFallbackBannerMessage(err.code);
-      await setBanner('rateLimitFallback', {
-        visible: true,
-        message: bannerMsg,
-        reasonCode: err.code,
-        timestamp: new Date().toISOString()
-      });
-
-      const pngBuffer = base64ToArrayBuffer(base64Png);
-      const pngFilename = `slide-capture-${Date.now()}.png`;
-      const cloudReady = await canCallGoogleWorkspace();
-
-      let ocrText = '';
-      let driveFile = null;
-      let notebookPngUploaded = false;
-      let localRelativePath = null;
-
-      if (cloudReady) {
-        if (course.driveFolderId) {
-          driveFile = await uploadFileToCourseFolder(
-            course.driveFolderId,
-            pngFilename,
-            'image/png',
-            pngBuffer
-          );
-        }
-        if (course.notebookId) {
-          const nbUpload = await uploadBinarySourceToNotebook(
-            course.notebookId,
-            pngFilename,
-            'image/png',
-            pngBuffer
-          );
-          notebookPngUploaded = Boolean(nbUpload?.ok);
-        }
-        ocrText = await runDriveBuiltInOcr(pngBuffer, course.driveFolderId);
-      } else {
-        // Local Mode fallback: save PNG into Downloads/Courses/<Course Name>/ and surface in list
-        const safeCourse = sanitizeFolderName(course.name);
-        localRelativePath = `Courses/${safeCourse}/${pngFilename}`;
-        const downloadId = await downloadToCourseSubfolder({
-          url: dataUrl,
-          relativePath: localRelativePath
-        });
-        await addRecentDownload({
-          downloadId,
-          courseId: course.id,
-          courseName: course.name,
-          filename: pngFilename,
-          relativePath: localRelativePath,
-          url: dataUrl,
-          finalUrl: dataUrl,
-          mime: 'image/png',
-          timestamp: new Date().toISOString(),
-          syncedToDrive: false,
-          syncedToNotebook: false,
-          syncStatus: 'ready',
-          syncMessage: `Saved to Downloads/${localRelativePath}`
-        });
-        ocrText =
-          `Local Mode: Saved raw screenshot to Downloads/${localRelativePath}. ` +
-          `Sign in with Google to run Drive Built-in OCR automatically.`;
-      }
-
-      const fallbackMarkdown = [
-        `### Google Drive OCR Capture (${err.code})`,
-        `- Source Page: ${pageTitle} (${tab.url || ''})`,
-        driveFile?.webViewLink
-          ? `- Saved Raw PNG in Drive: [${pngFilename}](${driveFile.webViewLink})`
-          : `- Image File: \`${localRelativePath ? `Downloads/${localRelativePath}` : pngFilename}\``,
-        notebookPngUploaded ? `- Added raw PNG diagram directly to NotebookLM sources.` : '',
-        '',
-        '#### Extracted OCR Text',
-        ocrText
-      ]
-        .filter(Boolean)
-        .join('\n');
-
-      await updateCourseLectureState(course.id, {
-        screenCaptureCounts: { [lectureKey]: nextCaptureNum }
-      });
-
-      const syncResult = await appendAndSyncCourseMarkdown(
-        course,
-        `Screen Capture #${nextCaptureNum} (Drive OCR Fallback)`,
-        fallbackMarkdown,
-        {
-          lectureKey,
-          lectureTitle,
-          pageUrl: tab.url || ''
-        }
-      );
-
-      await appendActivityLog(
-        'warning',
-        `${bannerMsg}${localRelativePath ? ` Saved to Downloads/${localRelativePath}.` : ''} (Reason: ${err.code})`,
-        course.name
-      );
-      notifyUiStateChanged();
-
-      return {
-        ok: true,
-        mode: 'drive-ocr-fallback',
-        reasonCode: err.code,
-        pngFilename,
-        driveFile,
-        notebookPngUploaded,
-        ocrText,
-        syncResult
-      };
+    if (queueMode === 'auto-process') {
+      processCaptureQueue({ manual: false }).catch(() => {});
     }
+
+    return {
+      ok: true,
+      queued: true,
+      captureId,
+      queueMode,
+      item: meta
+    };
   } catch (err) {
     const msg = err?.message || String(err);
     await appendActivityLog('error', `Screen capture failed: ${msg}`, course.name);
     notifyUiStateChanged();
+    return { ok: false, error: msg };
+  }
+}
+
+async function processCaptureQueue({ manual = false, singleItemId = null } = {}) {
+  if (captureQueueBusy) {
+    captureQueuePendingRescan.active = true;
+    if (manual) {
+      captureQueuePendingRescan.manual = true;
+      if (activeCaptureQueuePromise) {
+        return activeCaptureQueuePromise;
+      }
+    }
+    return { ok: true, busy: true };
+  }
+
+  captureQueueBusy = true;
+  const runPromise = (async () => {
+  const results = [];
+
+  try {
+    await recoverStuckProcessingCaptures({ staleMs: 120000 });
+    const settings = await getLocalSettings();
+    if (!manual && !singleItemId && settings.captureQueueMode !== 'auto-process') {
+      await syncCaptureQueueAlarm();
+      return { ok: true, skipped: true, results };
+    }
+
+    const allPending = await listCaptureMetadata({ includeCompleted: false });
+    const now = Date.now();
+    const eligible = allPending.filter((item) => {
+      if (singleItemId) return item.id === singleItemId && item.status !== 'completed';
+      if (manual) return item.status === 'queued' || item.status === 'failed';
+      return (
+        item.status === 'queued' &&
+        (!item.nextRetryAt || Date.parse(item.nextRetryAt) <= now)
+      );
+    });
+
+    const courses = await getCourses();
+
+    for (const stub of eligible) {
+      await updateCapture(stub.id, { status: 'processing', nextRetryAt: null });
+      notifyCaptureQueueUpdated();
+
+      const fullItem = await getCaptureById(stub.id);
+      if (!fullItem || !fullItem.imageBlob) {
+        await updateCapture(stub.id, {
+          status: 'failed',
+          lastError: 'Captured PNG blob missing from local queue.',
+          lastErrorCode: 'MISSING_BLOB'
+        });
+        notifyCaptureQueueUpdated();
+        continue;
+      }
+
+      const course = courses.find((c) => c.id === fullItem.courseId) || (await resolveActiveCourse());
+      if (!course) {
+        await updateCapture(stub.id, {
+          status: 'queued',
+          lastError: 'Create or select a course before processing capture.',
+          lastErrorCode: 'NO_COURSE'
+        });
+        notifyCaptureQueueUpdated();
+        continue;
+      }
+
+      const arrayBuffer = await fullItem.imageBlob.arrayBuffer();
+      const base64Png = arrayBufferToBase64(arrayBuffer);
+
+      try {
+        const latestSettings = await getLocalSettings();
+        if (latestSettings.forceDriveOcrMode) {
+          const ocrRes = await withServiceWorkerKeepalive(() =>
+            runDriveOcrForCaptureItem(fullItem, base64Png, course, 'FORCE_DRIVE_OCR')
+          );
+          results.push({ id: fullItem.id, ok: true, mode: 'drive-ocr', ...ocrRes });
+          continue;
+        }
+
+        const markdown = await withServiceWorkerKeepalive(() =>
+          analyzeScreenCapture(base64Png, {
+            courseName: course.name,
+            pageTitle: fullItem.pageTitle
+          })
+        );
+
+        await setBanner('rateLimitFallback', null);
+        const { lectureKey: derivedKey, lectureTitle: derivedTitle } = deriveLectureContext(
+          fullItem.pageUrl || '',
+          fullItem.pageTitle || 'Course Screen',
+          course.name
+        );
+        const lectureKey = fullItem.lectureKey || derivedKey;
+        const lectureTitle = fullItem.lectureTitle || derivedTitle;
+        const lectureState = await getCourseLectureState(course.id);
+        const nextCaptureNum = (lectureState.screenCaptureCounts[lectureKey] || 0) + 1;
+
+        await updateCourseLectureState(course.id, {
+          screenCaptureCounts: { [lectureKey]: nextCaptureNum }
+        });
+
+        const syncResult = await appendAndSyncCourseMarkdown(
+          course,
+          `Screen Capture #${nextCaptureNum} (Gemini 3.8 Flash)`,
+          markdown,
+          {
+            lectureKey,
+            lectureTitle,
+            pageUrl: fullItem.pageUrl || ''
+          }
+        );
+
+        await completeCaptureAndPurgeBlob(fullItem.id, { processedMode: 'gemini' });
+        await appendActivityLog(
+          'success',
+          `Processed queued slide via Gemini 3.8 Flash${syncResult.docSynced ? ' -> Google Doc' : ''}${syncResult.notebookSynced ? ' & Consolidated NotebookLM' : ''}.`,
+          course.name
+        );
+        notifyCaptureQueueUpdated();
+        results.push({ id: fullItem.id, ok: true, mode: 'gemini', markdown, syncResult });
+      } catch (err) {
+        if (err instanceof GeminiFallbackError) {
+          const isMissingKey = err.code === 'NO_API_KEY';
+          const isTransient =
+            err.code === 'HTTP_503' ||
+            err.code === 'HTTP_429' ||
+            err.code === 'HTTP_500' ||
+            err.code === 'HTTP_502' ||
+            err.code === 'HTTP_504' ||
+            err.code === 'TIMEOUT' ||
+            err.code === 'NETWORK';
+
+          if (isTransient) {
+            const ageMs = Date.now() - (Date.parse(fullItem.capturedAt || 0) || Date.now());
+            const latestSettings = await getLocalSettings();
+            if (latestSettings.captureAutoFallbackAfter24h !== false && ageMs >= CAPTURE_24H_FALLBACK_MS) {
+              const ocrRes = await withServiceWorkerKeepalive(() =>
+                runDriveOcrForCaptureItem(fullItem, base64Png, course, err.code)
+              );
+              results.push({ id: fullItem.id, ok: true, mode: 'drive-ocr-24h', ...ocrRes });
+              continue;
+            }
+
+            const nextRetryCount = (fullItem.retryCount || 0) + 1;
+            const delayMs = computeBackoffDelayMs(nextRetryCount);
+            const nextRetryAt = new Date(Date.now() + delayMs).toISOString();
+            await updateCapture(fullItem.id, {
+              status: 'queued',
+              retryCount: nextRetryCount,
+              nextRetryAt,
+              lastError: err.message,
+              lastErrorCode: err.code
+            });
+            await appendActivityLog(
+              'warning',
+              `Slide "${fullItem.pageTitle}" queued for retry #${nextRetryCount} in ${Math.round(delayMs / 60000)}m (${err.code}).`,
+              course.name
+            );
+            notifyCaptureQueueUpdated();
+            results.push({ id: fullItem.id, ok: false, queuedRetry: true, reasonCode: err.code, retryCount: nextRetryCount, nextRetryAt });
+            continue;
+          }
+
+          if (isMissingKey) {
+            await updateCapture(fullItem.id, {
+              status: 'queued',
+              nextRetryAt: null,
+              lastError: err.message,
+              lastErrorCode: 'NO_API_KEY'
+            });
+            await appendActivityLog(
+              'warning',
+              `Slide "${fullItem.pageTitle}" waiting in queue: add a Gemini API key or click Drive OCR Fallback.`,
+              course.name
+            );
+            notifyCaptureQueueUpdated();
+            results.push({ id: fullItem.id, ok: false, queuedRetry: false, reasonCode: 'NO_API_KEY' });
+            continue;
+          }
+        }
+
+        const errMsg = err?.message || String(err);
+        await updateCapture(fullItem.id, {
+          status: 'failed',
+          lastError: errMsg,
+          lastErrorCode: 'FATAL'
+        });
+        await appendActivityLog('error', `Queued slide failed (${fullItem.pageTitle}): ${errMsg}`, course.name);
+        notifyCaptureQueueUpdated();
+        results.push({ id: fullItem.id, ok: false, error: errMsg });
+      }
+    }
+
+    await syncCaptureQueueAlarm();
+    return { ok: true, processedCount: results.length, results };
+  } finally {
+    captureQueueBusy = false;
+    activeCaptureQueuePromise = null;
+    if (captureQueuePendingRescan.active) {
+      const followUpManual = captureQueuePendingRescan.manual;
+      captureQueuePendingRescan = { active: false, manual: false };
+      if (followUpManual) {
+        await processCaptureQueue({ manual: true }).catch(() => {});
+      } else {
+        processCaptureQueue({ manual: false }).catch(() => {});
+      }
+    }
+  }
+  })();
+  activeCaptureQueuePromise = runPromise;
+  return runPromise;
+}
+
+async function handleRunCaptureDriveOcr(captureId) {
+  const fullItem = await getCaptureById(captureId);
+  if (!fullItem) {
+    return { ok: false, error: 'Capture queue item not found.' };
+  }
+  if (!fullItem.imageBlob) {
+    return { ok: false, error: 'Capture image already processed or purged.' };
+  }
+  const courses = await getCourses();
+  const course = courses.find((c) => c.id === fullItem.courseId) || (await resolveActiveCourse());
+  if (!course) {
+    return { ok: false, error: 'Create or select a course before running Drive OCR.' };
+  }
+
+  await updateCapture(fullItem.id, { status: 'processing', nextRetryAt: null });
+  notifyCaptureQueueUpdated();
+
+  try {
+    const arrayBuffer = await fullItem.imageBlob.arrayBuffer();
+    const base64Png = arrayBufferToBase64(arrayBuffer);
+    const res = await withServiceWorkerKeepalive(() =>
+      runDriveOcrForCaptureItem(fullItem, base64Png, course, 'MANUAL_DRIVE_OCR')
+    );
+    await syncCaptureQueueAlarm();
+    return res;
+  } catch (err) {
+    const msg = err?.message || String(err);
+    await updateCapture(fullItem.id, {
+      status: 'queued',
+      lastError: msg,
+      lastErrorCode: 'DRIVE_OCR_ERROR'
+    });
+    notifyCaptureQueueUpdated();
     return { ok: false, error: msg };
   }
 }
@@ -2927,12 +3562,14 @@ async function buildUiStateSnapshot() {
     oauthProfile,
     recordingSession,
     meetingCcSession,
+    tier1bCaptionSession,
     screenRecordingSession,
     liveTranslateSession,
     liveTranslateBuffer,
     banners,
     recentDownloads,
     activityLog,
+    captureQueue,
     testMode,
     activeTab
   ] = await Promise.all([
@@ -2941,12 +3578,14 @@ async function buildUiStateSnapshot() {
     getOAuthProfile(),
     getRecordingSession(),
     getMeetingCcSession(),
+    getTier1bCaptionSession(),
     getScreenRecordingSession(),
     getLiveTranslateSession(),
     getLiveTranslateBuffer(),
     getBanners(),
     getRecentDownloads(),
     getActivityLog(),
+    listCaptureMetadata({ includeCompleted: false }),
     getTestMode(),
     getCurrentActiveTab()
   ]);
@@ -2970,6 +3609,8 @@ async function buildUiStateSnapshot() {
         ? `${settings.geminiApiKey.slice(0, 4)}...${settings.geminiApiKey.slice(-4)}`
         : '',
       forceDriveOcrMode: settings.forceDriveOcrMode,
+      captureQueueMode: settings.captureQueueMode === 'auto-process' ? 'auto-process' : 'capture-only',
+      captureAutoFallbackAfter24h: settings.captureAutoFallbackAfter24h !== false,
       autoRouteDownloads: settings.autoRouteDownloads,
       activeCourseId: activeCourse?.id || null,
       liveTranslateOverlayEnabled: settings.liveTranslateOverlayEnabled !== false
@@ -2978,9 +3619,11 @@ async function buildUiStateSnapshot() {
     oauthClientConfigured: isOAuthClientConfigured(),
     recordingSession,
     meetingCcSession,
+    tier1bCaptionSession,
     screenRecordingSession,
     liveTranslateSession,
     liveTranslateBuffer,
+    captureQueue,
     banners,
     recentDownloads,
     activityLog,
@@ -3024,12 +3667,32 @@ chrome.action.onClicked.addListener((tab) => {
 chrome.runtime.onInstalled.addListener(() => {
   configureEntryPoint();
   refreshConnectionStatus().catch(() => {});
+  recoverStuckProcessingCaptures({ staleMs: 0 })
+    .then(() => syncCaptureQueueAlarm())
+    .catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(() => {
   configureEntryPoint();
   refreshConnectionStatus().catch(() => {});
+  recoverStuckProcessingCaptures({ staleMs: 0 })
+    .then(() => processCaptureQueue({ manual: false }))
+    .catch(() => {});
 });
+
+if (chrome.alarms?.onAlarm) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm?.name === CAPTURE_RETRY_ALARM_NAME) {
+      processCaptureQueue({ manual: false }).catch(() => {});
+    }
+  });
+}
+
+if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') {
+  self.addEventListener('online', () => {
+    processCaptureQueue({ manual: false }).catch(() => {});
+  });
+}
 
 chrome.tabs.onActivated.addListener(async ({ tabId }) => {
   try {
@@ -3062,6 +3725,10 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
 chrome.tabs.onRemoved.addListener(async (closedTabId) => {
   try {
+    const tier1bSession = await getTier1bCaptionSession();
+    if (tier1bSession.state === 'watching' && tier1bSession.tabId === closedTabId) {
+      await handleStopTier1bCaptions({ reason: 'tab-closed' });
+    }
     const ltSession = await getLiveTranslateSession();
     if (ltSession.state === 'running' && ltSession.tabId === closedTabId) {
       await handleStopLiveTranslate({ reason: 'tab-closed' });
@@ -3081,6 +3748,10 @@ chrome.runtime.onConnect.addListener((port) => {
     activeSidePanelPorts.delete(port);
     if (activeSidePanelPorts.size === 0) {
       (async () => {
+        const tier1bSession = await getTier1bCaptionSession();
+        if (tier1bSession.state === 'watching') {
+          await handleStopTier1bCaptions({ reason: 'sidepanel-closed' });
+        }
         const ltSession = await getLiveTranslateSession();
         if (ltSession.state === 'running' || liveTranslateAudioStreamActive) {
           if (ltSession.overlayVisible) {
@@ -3174,6 +3845,12 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
   }
 
   if (command === 'toggle-transcript') {
+    const tier1bSession = await getTier1bCaptionSession();
+    if (tier1bSession.state === 'watching') {
+      await handleStopTier1bCaptions({ reason: 'shortcut-toggle' });
+      return;
+    }
+
     const session = await getRecordingSession();
     if (session.state === 'recording') {
       await handleStopTabAudio();
@@ -3255,7 +3932,17 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           if (typeof message.liveTranslateOverlayEnabled === 'boolean') {
             patch.liveTranslateOverlayEnabled = message.liveTranslateOverlayEnabled;
           }
+          if (message.captureQueueMode === 'capture-only' || message.captureQueueMode === 'auto-process') {
+            patch.captureQueueMode = message.captureQueueMode;
+          }
+          if (typeof message.captureAutoFallbackAfter24h === 'boolean') {
+            patch.captureAutoFallbackAfter24h = message.captureAutoFallbackAfter24h;
+          }
           await saveLocalSettings(patch);
+          await syncCaptureQueueAlarm();
+          if (patch.captureQueueMode === 'auto-process') {
+            processCaptureQueue({ manual: false }).catch(() => {});
+          }
           await appendActivityLog('info', 'Updated extension settings.');
           notifyUiStateChanged();
           sendResponse({ ok: true, state: await buildUiStateSnapshot() });
@@ -3280,6 +3967,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }
         case 'SCRAPE_CAPTIONS': {
           const res = await handleScrapeCaptions();
+          sendResponse({ ...res, state: await buildUiStateSnapshot() });
+          break;
+        }
+        case 'TIER1B_CAPTION_LINE': {
+          const res = await handleTier1bCaptionLine(message);
+          sendResponse(res);
+          break;
+        }
+        case 'STOP_TIER1B_CAPTIONS': {
+          const res = await handleStopTier1bCaptions({ reason: 'user-stop' });
           sendResponse({ ...res, state: await buildUiStateSnapshot() });
           break;
         }
@@ -3494,6 +4191,33 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         case 'CAPTURE_SCREEN': {
           const res = await handleCaptureScreen();
           sendResponse({ ...res, state: await buildUiStateSnapshot() });
+          break;
+        }
+        case 'PROCESS_CAPTURE_QUEUE': {
+          const res = await processCaptureQueue({
+            manual: true,
+            singleItemId: message.captureId || null
+          });
+          sendResponse({ ...res, state: await buildUiStateSnapshot() });
+          break;
+        }
+        case 'RUN_CAPTURE_DRIVE_OCR': {
+          const res = await handleRunCaptureDriveOcr(message.captureId);
+          sendResponse({ ...res, state: await buildUiStateSnapshot() });
+          break;
+        }
+        case 'DELETE_CAPTURE_QUEUE_ITEM': {
+          await deleteCapture(message.captureId);
+          await syncCaptureQueueAlarm();
+          notifyCaptureQueueUpdated();
+          sendResponse({ ok: true, state: await buildUiStateSnapshot() });
+          break;
+        }
+        case 'CLEAR_CAPTURE_QUEUE_FOR_TESTS': {
+          await clearAllCaptures();
+          await syncCaptureQueueAlarm();
+          notifyCaptureQueueUpdated();
+          sendResponse({ ok: true, state: await buildUiStateSnapshot() });
           break;
         }
         case 'SYNC_DOWNLOAD_MATERIAL': {

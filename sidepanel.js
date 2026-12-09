@@ -32,6 +32,7 @@ const els = {
   recordingTimerText: document.getElementById('recording-timer-text'),
   recordTranscriptBtn: document.getElementById('record-transcript-btn'),
   stopAudioBtn: document.getElementById('stop-audio-btn'),
+  stopTier1bBtn: document.getElementById('stop-tier1b-btn'),
 
   tablist: document.querySelector('.tablist'),
   tabCourse: document.getElementById('tab-course'),
@@ -75,6 +76,13 @@ const els = {
 
   captureScreenBtn: document.getElementById('capture-screen-btn'),
   forceOcrPill: document.getElementById('force-ocr-pill'),
+  captureToast: document.getElementById('capture-toast'),
+  captureQueueBar: document.getElementById('capture-queue-bar'),
+  captureQueuePill: document.getElementById('capture-queue-pill'),
+  processCaptureQueueBtn: document.getElementById('process-capture-queue-btn'),
+
+  captureQueueSection: document.getElementById('capture-queue-section'),
+  captureQueueList: document.getElementById('capture-queue-list'),
 
   autoFolderToggle: document.getElementById('auto-folder-toggle'),
   downloadsList: document.getElementById('downloads-list'),
@@ -104,6 +112,8 @@ const els = {
   saveGeminiKeyBtn: document.getElementById('save-gemini-key-btn'),
   clearGeminiKeyBtn: document.getElementById('clear-gemini-key-btn'),
   forceDriveOcrToggle: document.getElementById('force-drive-ocr-toggle'),
+  captureQueueModeSelect: document.getElementById('capture-queue-mode-select'),
+  capture24hFallbackToggle: document.getElementById('capture-24h-fallback-toggle'),
   oauthEmailDisplay: document.getElementById('oauth-email-display'),
   statusDrive: document.getElementById('status-drive'),
   statusDocs: document.getElementById('status-docs'),
@@ -127,6 +137,8 @@ const noticeQueue = [];
 let activeNotice = null;
 let suppressDismissOnClose = false;
 let lastShownFallbackNotice = '';
+let captureToastTimer = null;
+let captureRetryRefreshInterval = null;
 
 /**
  * Reuse one on-device Chrome Translator per panel lifetime so concurrent renders
@@ -238,8 +250,13 @@ function syncStatefulButtonsDisabled(state) {
   const isMeetingRec = recState === 'recording' && recMode === 'meeting';
   const isRecBusy = recState === 'starting' || recState === 'stopping' || recState === 'recording';
 
-  setButtonDisabledRespectingProcessing(els.recordTranscriptBtn, isRecBusy);
+  const tier1bState = state.tier1bCaptionSession?.state || 'idle';
+  const isTier1bWatching = tier1bState === 'watching';
+  const isTier1bBusy = tier1bState === 'watching' || tier1bState === 'stopping';
+
+  setButtonDisabledRespectingProcessing(els.recordTranscriptBtn, isRecBusy || isTier1bBusy);
   setButtonDisabledRespectingProcessing(els.stopAudioBtn, !isLectureRec || recState === 'stopping');
+  setButtonDisabledRespectingProcessing(els.stopTier1bBtn, !isTier1bWatching || tier1bState === 'stopping');
   setButtonDisabledRespectingProcessing(els.meetingStartAudioBtn, isRecBusy);
   setButtonDisabledRespectingProcessing(els.meetingStopAudioBtn, !isMeetingRec || recState === 'stopping');
 
@@ -592,20 +609,29 @@ function formatDuration(startedAtIso) {
 }
 
 function updateRecordingTimerDisplay() {
-  if (!latestState?.recordingSession || latestState.recordingSession.state !== 'recording') {
+  const recActive = latestState?.recordingSession?.state === 'recording';
+  const tier1bActive = latestState?.tier1bCaptionSession?.state === 'watching';
+  if (!recActive && !tier1bActive) {
     if (recordingTimerInterval) {
       clearInterval(recordingTimerInterval);
       recordingTimerInterval = null;
     }
     return;
   }
-  const elapsedSec = getElapsedSeconds(latestState.recordingSession.startedAt);
-  const elapsed = formatDuration(latestState.recordingSession.startedAt);
-  if (latestState.recordingSession.mode === 'meeting') {
-    const chunkHint = elapsedSec >= 840 ? ' (14m+ — Stop soon to chunk cleanly)' : '';
-    els.meetingAudioTimerText.textContent = `Recording Meeting Audio (No Mic) — ${elapsed}${chunkHint}`;
-  } else {
-    els.recordingTimerText.textContent = `Recording Tab Audio (Unmuted) — ${elapsed}`;
+  if (recActive) {
+    const elapsedSec = getElapsedSeconds(latestState.recordingSession.startedAt);
+    const elapsed = formatDuration(latestState.recordingSession.startedAt);
+    if (latestState.recordingSession.mode === 'meeting') {
+      const chunkHint = elapsedSec >= 840 ? ' (14m+ — Stop soon to chunk cleanly)' : '';
+      els.meetingAudioTimerText.textContent = `Recording Meeting Audio (No Mic) — ${elapsed}${chunkHint}`;
+    } else {
+      els.recordingTimerText.textContent = `Recording Tab Audio (Unmuted) — ${elapsed}`;
+    }
+  } else if (tier1bActive) {
+    const s = latestState.tier1bCaptionSession;
+    const elapsed = formatDuration(s.startedAt);
+    const count = s.lineCount || (Array.isArray(s.lines) ? s.lines.length : 0);
+    els.recordingTimerText.textContent = `Capturing Live DOM Captions — ${count} line${count === 1 ? '' : 's'} (${elapsed})`;
   }
 }
 
@@ -646,6 +672,162 @@ function arrayBufferToBase64(buffer) {
     binary += String.fromCharCode(...slice);
   }
   return btoa(binary);
+}
+
+function showCaptureToast(text = 'Screenshot saved to AI queue') {
+  if (!els.captureToast) return;
+  els.captureToast.textContent = text;
+  els.captureToast.classList.remove('hidden');
+  if (captureToastTimer) clearTimeout(captureToastTimer);
+  captureToastTimer = setTimeout(() => {
+    els.captureToast?.classList.add('hidden');
+    captureToastTimer = null;
+  }, 2400);
+}
+
+function formatRetryEta(nextRetryAtIso) {
+  if (!nextRetryAtIso) return '';
+  const diffMs = Date.parse(nextRetryAtIso) - Date.now();
+  if (!Number.isFinite(diffMs) || diffMs <= 0) return 'due now';
+  const mins = Math.max(1, Math.ceil(diffMs / 60000));
+  return `${mins}m`;
+}
+
+function getCaptureStatusDisplay(item) {
+  if (item.status === 'processing') {
+    return { label: 'Processing...', badgeClass: 'badge badge-accent' };
+  }
+  if (item.status === 'failed') {
+    return { label: 'Failed', badgeClass: 'badge badge-danger' };
+  }
+  if ((item.retryCount || 0) > 0) {
+    const codeMatch = String(item.lastErrorCode || '').match(/(\d{3})/);
+    const suffix = codeMatch ? ` (${codeMatch[1]})` : item.lastErrorCode ? ` (${item.lastErrorCode})` : '';
+    return { label: `Retrying${suffix}`, badgeClass: 'badge badge-warning' };
+  }
+  return { label: 'Queued', badgeClass: 'badge badge-neutral' };
+}
+
+function renderCaptureQueueUi(state) {
+  const queue = Array.isArray(state.captureQueue) ? state.captureQueue : [];
+  const activeItems = queue.filter((it) => it && it.status !== 'completed');
+  const queueMode = state.settings?.captureQueueMode === 'auto-process' ? 'auto-process' : 'capture-only';
+
+  const processingCount = activeItems.filter((it) => it.status === 'processing').length;
+  const waitingCount = activeItems.filter((it) => it.status === 'queued').length;
+  const nextRetryMs = activeItems
+    .filter((it) => it.status === 'queued' && it.nextRetryAt)
+    .map((it) => Date.parse(it.nextRetryAt))
+    .filter((ms) => Number.isFinite(ms))
+    .sort((a, b) => a - b)[0];
+
+  if (captureRetryRefreshInterval) {
+    clearInterval(captureRetryRefreshInterval);
+    captureRetryRefreshInterval = null;
+  }
+  if (nextRetryMs && nextRetryMs > Date.now()) {
+    captureRetryRefreshInterval = setInterval(() => {
+      if (latestState) renderCaptureQueueUi(latestState);
+    }, 15000);
+  }
+
+  // Card 2 compact queue bar
+  if (els.captureQueueBar) {
+    els.captureQueueBar.classList.toggle('hidden', activeItems.length === 0);
+    if (activeItems.length > 0) {
+      let pillText = `${activeItems.length} queued`;
+      let pillClass = 'badge badge-neutral';
+      if (processingCount > 0) {
+        pillText = waitingCount > 0 ? `Processing · ${waitingCount} waiting` : 'Processing 1 slide...';
+        pillClass = 'badge badge-accent';
+      } else if (queueMode === 'auto-process' && nextRetryMs) {
+        const eta = formatRetryEta(new Date(nextRetryMs).toISOString());
+        pillText = `${waitingCount} queued · Next retry in ${eta}`;
+        pillClass = 'badge badge-warning';
+      } else if (queueMode === 'capture-only') {
+        pillText = `${activeItems.length} queued · Process Later`;
+      }
+      els.captureQueuePill.textContent = pillText;
+      els.captureQueuePill.className = pillClass;
+      if (els.processCaptureQueueBtn && !els.processCaptureQueueBtn.classList.contains('is-processing')) {
+        els.processCaptureQueueBtn.disabled = activeItems.every((it) => it.status === 'processing');
+      }
+    }
+  }
+
+  // Card 3 queued slide list (top of Card 3)
+  if (els.captureQueueSection && els.captureQueueList) {
+    els.captureQueueSection.classList.toggle('hidden', activeItems.length === 0);
+    els.captureQueueList.replaceChildren();
+    for (const item of activeItems) {
+      const li = document.createElement('li');
+      li.className = 'capture-queue-item';
+
+      const topRow = document.createElement('div');
+      topRow.className = 'capture-queue-top';
+
+      const metaDiv = document.createElement('div');
+      metaDiv.className = 'capture-queue-meta';
+      const titleSpan = document.createElement('span');
+      titleSpan.className = 'capture-queue-title';
+      titleSpan.textContent = item.pageTitle || 'Course Screen';
+
+      const timeStr = item.capturedAt
+        ? new Date(item.capturedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        : '';
+      const etaText =
+        item.status === 'queued' && item.nextRetryAt
+          ? ` · Next retry in ${formatRetryEta(item.nextRetryAt)}`
+          : '';
+      const subSpan = document.createElement('span');
+      subSpan.className = 'capture-queue-sub';
+      subSpan.textContent = `${item.courseName || 'Course'} · ${timeStr}${etaText}`;
+      metaDiv.append(titleSpan, subSpan);
+
+      const statusInfo = getCaptureStatusDisplay(item);
+      const badgeSpan = document.createElement('span');
+      badgeSpan.className = statusInfo.badgeClass;
+      badgeSpan.textContent = statusInfo.label;
+
+      topRow.append(metaDiv, badgeSpan);
+
+      const actionsDiv = document.createElement('div');
+      actionsDiv.className = 'capture-queue-actions';
+
+      const ocrBtn = document.createElement('button');
+      ocrBtn.type = 'button';
+      ocrBtn.className = 'btn btn-secondary btn-sm';
+      ocrBtn.textContent = 'Drive OCR Fallback';
+      ocrBtn.disabled = item.status === 'processing';
+      ocrBtn.addEventListener('click', () => {
+        withProcessing(ocrBtn, async () => {
+          const resp = await sendBg('RUN_CAPTURE_DRIVE_OCR', { captureId: item.id });
+          if (resp?.state) renderState(resp.state);
+          if (resp?.ok) {
+            els.latestNotesDetails.open = true;
+          } else if (resp?.error) {
+            setInlineFeedback('Drive OCR Fallback', resp.error, 'error');
+          }
+        });
+      });
+
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.className = 'btn btn-ghost btn-sm';
+      deleteBtn.textContent = 'Delete';
+      deleteBtn.disabled = item.status === 'processing';
+      deleteBtn.addEventListener('click', () => {
+        withProcessing(deleteBtn, async () => {
+          const resp = await sendBg('DELETE_CAPTURE_QUEUE_ITEM', { captureId: item.id });
+          if (resp?.state) renderState(resp.state);
+        });
+      });
+
+      actionsDiv.append(ocrBtn, deleteBtn);
+      li.append(topRow, actionsDiv);
+      els.captureQueueList.appendChild(li);
+    }
+  }
 }
 
 function renderState(state) {
@@ -757,22 +939,26 @@ function renderState(state) {
     });
   }
 
-  // Recording state (shared tabCapture lock for Lecture Audio vs Meeting Audio)
+  // Recording state (shared tabCapture lock for Lecture Audio vs Meeting Audio) + Tier 1B DOM captions
   const recState = state.recordingSession?.state || 'idle';
   const recMode = state.recordingSession?.mode || 'lecture';
   const isLectureRec = recState === 'recording' && recMode !== 'meeting';
   const isMeetingRec = recState === 'recording' && recMode === 'meeting';
   const isRecBusy = recState === 'starting' || recState === 'stopping' || recState === 'recording';
 
-  els.recordingStatusBox.classList.toggle('hidden', !isLectureRec);
+  const tier1bState = state.tier1bCaptionSession?.state || 'idle';
+  const isTier1bWatching = tier1bState === 'watching';
+
+  els.recordingStatusBox.classList.toggle('hidden', !isLectureRec && !isTier1bWatching);
   els.stopAudioBtn.classList.toggle('hidden', !isLectureRec);
-  els.recordTranscriptBtn.classList.toggle('hidden', isLectureRec);
+  els.stopTier1bBtn?.classList.toggle('hidden', !isTier1bWatching);
+  els.recordTranscriptBtn.classList.toggle('hidden', isLectureRec || isTier1bWatching);
 
   els.meetingAudioStatusBox.classList.toggle('hidden', !isMeetingRec);
   els.meetingStopAudioBtn.classList.toggle('hidden', !isMeetingRec);
   els.meetingStartAudioBtn.classList.toggle('hidden', isMeetingRec);
 
-  if (recState === 'recording') {
+  if (recState === 'recording' || isTier1bWatching) {
     updateRecordingTimerDisplay();
     if (!recordingTimerInterval) {
       recordingTimerInterval = setInterval(updateRecordingTimerDisplay, 1000);
@@ -834,6 +1020,15 @@ function renderState(state) {
   els.autoFolderToggle.checked = Boolean(state.settings?.autoRouteDownloads);
   els.forceDriveOcrToggle.checked = Boolean(state.settings?.forceDriveOcrMode);
   els.forceOcrPill.classList.toggle('hidden', !state.settings?.forceDriveOcrMode);
+  if (els.captureQueueModeSelect) {
+    els.captureQueueModeSelect.value =
+      state.settings?.captureQueueMode === 'auto-process' ? 'auto-process' : 'capture-only';
+  }
+  if (els.capture24hFallbackToggle) {
+    els.capture24hFallbackToggle.checked = state.settings?.captureAutoFallbackAfter24h !== false;
+  }
+
+  renderCaptureQueueUi(state);
 
   if (document.activeElement !== els.geminiKeyInput) {
     els.geminiKeyInput.placeholder = state.settings?.hasGeminiApiKey
@@ -917,9 +1112,30 @@ function renderState(state) {
     }
   }
 
-  // Notes preview & log
-  els.notesPreviewCode.textContent =
-    state.activeNotesPreview || 'No notes captured for the active course yet.';
+  // Notes preview & log (append live streaming Tier 1B DOM caption lines while active)
+  const baseNotes = state.activeNotesPreview || '';
+  const tier1bLines = Array.isArray(state.tier1bCaptionSession?.lines)
+    ? state.tier1bCaptionSession.lines
+    : [];
+  if (state.tier1bCaptionSession?.state === 'watching') {
+    const liveBlockHeader = `## Live DOM Captions (Capturing: ${state.tier1bCaptionSession.selector || 'DOM'} — ${tier1bLines.length} lines)`;
+    const liveBody = tier1bLines.length > 0
+      ? tier1bLines
+          .map((item) => {
+            const t = item.timestamp
+              ? new Date(item.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+              : '';
+            return t ? `- **${t}** ${item.text}` : `- ${item.text}`;
+          })
+          .join('\n')
+      : '_Waiting for on-screen captions to appear..._';
+    els.notesPreviewCode.textContent = baseNotes
+      ? `${baseNotes.trimEnd()}\n\n${liveBlockHeader}\n${liveBody}`
+      : `${liveBlockHeader}\n${liveBody}`;
+  } else {
+    els.notesPreviewCode.textContent =
+      baseNotes || 'No notes captured for the active course yet.';
+  }
 
   const logEntries = state.activityLog || [];
   els.activityLogList.replaceChildren();
@@ -1216,6 +1432,7 @@ function wireEventListeners() {
     withProcessing(els.recordTranscriptBtn, async () => {
       const resp = await sendBg('SCRAPE_CAPTIONS');
       if (resp?.ok) els.latestNotesDetails.open = true;
+      else if (resp?.error) setInlineFeedback('Video Transcript', resp.error, 'error');
       if (resp?.state) renderState(resp.state);
     });
   });
@@ -1228,11 +1445,47 @@ function wireEventListeners() {
     });
   });
 
-  els.captureScreenBtn.addEventListener('click', () => {
-    withProcessing(els.captureScreenBtn, async () => {
-      const resp = await sendBg('CAPTURE_SCREEN');
-      if (resp?.ok) els.latestNotesDetails.open = true;
+  els.stopTier1bBtn?.addEventListener('click', () => {
+    withProcessing(els.stopTier1bBtn, async () => {
+      const resp = await sendBg('STOP_TIER1B_CAPTIONS');
+      if (resp?.ok && resp?.saved) els.latestNotesDetails.open = true;
+      else if (resp?.error) setInlineFeedback('Live DOM Captions', resp.error, 'error');
       if (resp?.state) renderState(resp.state);
+    });
+  });
+
+  els.captureScreenBtn.addEventListener('click', () => {
+    // Non-blocking: NEVER turn Capture Screen grey/"Processing..." so rapid clicks queue immediately
+    sendBg('CAPTURE_SCREEN')
+      .then((resp) => {
+        if (resp?.state) renderState(resp.state);
+        if (resp?.ok) {
+          showCaptureToast('Screenshot saved to AI queue');
+        } else if (resp?.error) {
+          setInlineFeedback('Slide Capture', resp.error, 'error');
+        }
+      })
+      .catch((err) => {
+        setInlineFeedback('Slide Capture', formatBridgeError(err), 'error');
+      });
+  });
+
+  els.processCaptureQueueBtn?.addEventListener('click', () => {
+    withProcessing(els.processCaptureQueueBtn, async () => {
+      try {
+        const resp = await sendBg('PROCESS_CAPTURE_QUEUE');
+        if (resp?.state) renderState(resp.state);
+        if (resp?.ok) {
+          const succeeded = (resp.results || []).some((r) => r.ok);
+          if (succeeded) {
+            els.latestNotesDetails.open = true;
+          }
+        } else if (resp?.error) {
+          setInlineFeedback('Process Slide Queue', resp.error, 'error');
+        }
+      } catch (err) {
+        setInlineFeedback('Process Slide Queue', formatBridgeError(err), 'error');
+      }
     });
   });
 
@@ -1318,6 +1571,20 @@ function wireEventListeners() {
   els.forceDriveOcrToggle.addEventListener('change', async () => {
     const resp = await sendBg('SAVE_SETTINGS', {
       forceDriveOcrMode: els.forceDriveOcrToggle.checked
+    });
+    if (resp?.state) renderState(resp.state);
+  });
+
+  els.captureQueueModeSelect?.addEventListener('change', async () => {
+    const resp = await sendBg('SAVE_SETTINGS', {
+      captureQueueMode: els.captureQueueModeSelect.value
+    });
+    if (resp?.state) renderState(resp.state);
+  });
+
+  els.capture24hFallbackToggle?.addEventListener('change', async () => {
+    const resp = await sendBg('SAVE_SETTINGS', {
+      captureAutoFallbackAfter24h: els.capture24hFallbackToggle.checked
     });
     if (resp?.state) renderState(resp.state);
   });
@@ -1647,18 +1914,26 @@ function wireEventListeners() {
 
   chrome.runtime.onMessage.addListener((message) => {
     if (message?.type === 'MEETING_TRANSLATE_INTERIM') {
-      // Guardrail 2: Render interim captions in English only to keep CPU & UI flicker near zero
-      const text = String(message.en || '').trim();
-      if (text) {
-        const prefix = message.speaker ? `${message.speaker}: ` : '';
-        els.translateInterimBox.textContent = `${prefix}${text}`;
-        els.translateInterimBox.classList.remove('hidden');
-        els.translateFeed.scrollTop = els.translateFeed.scrollHeight;
+      // Guardrail 2: Render interim captions in English only, skipping any text just committed above
+      const text = String(message.en || '').replace(/\s+/g, ' ').trim();
+      const buf = latestState?.liveTranslateBuffer || [];
+      const lastCommitted = String(buf[buf.length - 1]?.en || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (!text || (lastCommitted && (lastCommitted === text.toLowerCase() || lastCommitted.includes(text.toLowerCase())))) {
+        els.translateInterimBox.classList.add('hidden');
+        return;
       }
+      const prefix = message.speaker ? `${message.speaker}: ` : '';
+      els.translateInterimBox.textContent = `${prefix}${text}`;
+      els.translateInterimBox.classList.remove('hidden');
+      els.translateFeed.scrollTop = els.translateFeed.scrollHeight;
       return;
     }
     if (message?.type === 'MEETING_TRANSLATE_COMMIT') {
       els.translateInterimBox.classList.add('hidden');
+      refreshState().catch(() => {});
+      return;
+    }
+    if (message?.type === 'CAPTURE_QUEUE_UPDATED') {
       refreshState().catch(() => {});
       return;
     }

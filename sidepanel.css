@@ -1207,3 +1207,115 @@ dialog::backdrop {
   font-style: italic;
   color: var(--text-secondary);
 }
+
+/* --- Local Capture Queue UI --- */
+.capture-toast {
+  padding: 6px 9px;
+  border-radius: 6px;
+  background-color: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  color: #065f46;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+@media (prefers-color-scheme: dark) {
+  .capture-toast {
+    background-color: #052e16;
+    border-color: #166534;
+    color: #bbf7d0;
+  }
+}
+
+.capture-queue-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-color);
+}
+
+.capture-queue-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.capture-queue-subheading {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.capture-queue-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.capture-queue-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-color);
+  font-size: 11.5px;
+}
+
+.capture-queue-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.capture-queue-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.capture-queue-title {
+  display: block;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.capture-queue-sub {
+  display: block;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.capture-queue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.badge-danger {
+  background-color: #fef2f2;
+  color: #991b1b;
+  border: 1px solid #fecaca;
+}
+
+@media (prefers-color-scheme: dark) {
+  .badge-danger {
+    background-color: #450a0a;
+    color: #fecaca;
+    border-color: #7f1d1d;
+  }
+}

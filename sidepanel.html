@@ -74,7 +74,7 @@
         <kbd class="shortcut-pill">Alt+Shift+T</kbd>
       </div>
       <p class="card-desc">
-        Tier 1 extracts YouTube/HTML5 captions directly. If unavailable, captures internal tab audio without muting playback.
+        Tier 1 extracts YouTube/HTML5 captions or live on-screen DOM captions (Zoom, Meet, Teams). If unavailable, captures internal tab audio without muting playback.
       </p>
       <div id="recording-status-box" class="recording-bar hidden">
         <span class="rec-dot" aria-hidden="true"></span>
@@ -87,6 +87,9 @@
         <button type="button" id="stop-audio-btn" class="btn btn-danger hidden">
           Stop &amp; Generate Study Notes
         </button>
+        <button type="button" id="stop-tier1b-btn" class="btn btn-danger hidden">
+          Stop &amp; Save Live Captions
+        </button>
       </div>
     </section>
 
@@ -96,13 +99,22 @@
         <kbd class="shortcut-pill">Alt+Shift+S</kbd>
       </div>
       <p class="card-desc">
-        Uses <code>gemini-3.8-flash</code> (<code>thinkingLevel: low</code>), with automatic fallback to Google Drive OCR + PNG upload.
+        Saves screenshots to a local IndexedDB queue instantly, then processes notes via <code>gemini-3.8-flash</code> (<code>thinkingLevel: low</code>) when triggered or available.
       </p>
       <div class="button-row">
         <button type="button" id="capture-screen-btn" class="btn btn-primary">
           Capture Screen
         </button>
         <span id="force-ocr-pill" class="badge badge-accent hidden">Drive OCR Forced</span>
+      </div>
+      <div id="capture-toast" class="capture-toast hidden" role="status" aria-live="polite">
+        Screenshot saved to AI queue
+      </div>
+      <div id="capture-queue-bar" class="capture-queue-bar hidden">
+        <span id="capture-queue-pill" class="badge badge-neutral">0 queued</span>
+        <button type="button" id="process-capture-queue-btn" class="btn btn-secondary btn-sm">
+          Process Now
+        </button>
       </div>
     </section>
 
@@ -111,6 +123,12 @@
         <h2 id="materials-heading">3. Course Materials</h2>
         <span class="badge badge-neutral">Single Consolidated Notes + Sources</span>
       </div>
+
+      <div id="capture-queue-section" class="capture-queue-section hidden">
+        <div class="capture-queue-subheading">Queued Slide Captures</div>
+        <ul id="capture-queue-list" class="capture-queue-list" aria-label="Queued screen captures"></ul>
+      </div>
+
       <label for="auto-folder-toggle" class="checkbox-label">
         <input type="checkbox" id="auto-folder-toggle" class="brand-check">
         <span>Route downloads to <code>Courses/&lt;Course Name&gt;/</code></span>
@@ -400,6 +418,17 @@
           <label for="force-drive-ocr-toggle" class="checkbox-label">
             <input type="checkbox" id="force-drive-ocr-toggle" class="brand-check">
             <span>Force Drive OCR Mode (Skip Gemini API)</span>
+          </label>
+          <div class="field-group">
+            <label for="capture-queue-mode-select">Slide Capture Processing Mode</label>
+            <select id="capture-queue-mode-select" class="text-input">
+              <option value="capture-only" selected>Capture Only (Process Later)</option>
+              <option value="auto-process">Auto-Process &amp; Queue on Busy</option>
+            </select>
+          </div>
+          <label for="capture-24h-fallback-toggle" class="checkbox-label">
+            <input type="checkbox" id="capture-24h-fallback-toggle" class="brand-check" checked>
+            <span>Auto-fallback to Drive OCR after 24h of retries</span>
           </label>
         </section>
 
