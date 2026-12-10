@@ -13,7 +13,6 @@
         <img src="icons/icon-48.png" alt="" width="24" height="24" class="brand-icon">
         <div>
           <h1>Course Companion</h1>
-          <p class="subtitle">NotebookLM &amp; Google Docs Sync</p>
         </div>
       </div>
       <div class="header-icon-actions">
@@ -44,12 +43,11 @@
         <select id="course-select" aria-label="Active Course">
           <option value="">No courses yet — create one</option>
         </select>
-        <span id="routing-badge" class="badge badge-neutral">Default</span>
+        <button type="button" id="new-course-btn" class="btn btn-primary btn-sm">+New</button>
       </div>
       <div class="course-actions">
-        <button type="button" id="new-course-btn" class="btn btn-primary btn-sm">+ New Course</button>
-        <button type="button" id="open-doc-btn" class="btn btn-secondary btn-sm">Open Study Doc</button>
-        <button type="button" id="open-notebook-btn" class="btn btn-secondary btn-sm">Open in NotebookLM</button>
+        <button type="button" id="open-doc-btn" class="btn btn-secondary btn-sm">Doc</button>
+        <button type="button" id="open-notebook-btn" class="btn btn-secondary btn-sm">Notebook LM</button>
       </div>
     </div>
   </header>
@@ -99,7 +97,7 @@
         <kbd class="shortcut-pill">Alt+Shift+S</kbd>
       </div>
       <p class="card-desc">
-        Saves screenshots to a local IndexedDB queue instantly, then processes notes via <code>gemini-3.8-flash</code> (<code>thinkingLevel: low</code>) when triggered or available.
+        Captures and saves raw <code>.png</code> slides directly to Google Drive first (0 Gemini tokens), with optional on-demand Drive OCR or manual Gemini notes later.
       </p>
       <div class="button-row">
         <button type="button" id="capture-screen-btn" class="btn btn-primary">
@@ -108,20 +106,24 @@
         <span id="force-ocr-pill" class="badge badge-accent hidden">Drive OCR Forced</span>
       </div>
       <div id="capture-toast" class="capture-toast hidden" role="status" aria-live="polite">
-        Screenshot saved to AI queue
+        Screenshot captured — saving PNG to Drive...
       </div>
       <div id="capture-queue-bar" class="capture-queue-bar hidden">
         <span id="capture-queue-pill" class="badge badge-neutral">0 queued</span>
-        <button type="button" id="process-capture-queue-btn" class="btn btn-secondary btn-sm">
-          Process Now
-        </button>
+        <div class="capture-queue-bar-actions">
+          <button type="button" id="run-batch-ocr-btn" class="btn btn-primary btn-sm hidden">
+            Run OCR on Saved Slides
+          </button>
+          <button type="button" id="process-capture-queue-btn" class="btn btn-secondary btn-sm hidden">
+            Process with Gemini
+          </button>
+        </div>
       </div>
     </section>
 
     <section class="card" aria-labelledby="materials-heading">
       <div class="card-header">
         <h2 id="materials-heading">3. Course Materials</h2>
-        <span class="badge badge-neutral">Single Consolidated Notes + Sources</span>
       </div>
 
       <div id="capture-queue-section" class="capture-queue-section hidden">
@@ -255,14 +257,11 @@
 
             <section class="card" aria-labelledby="meeting-audio-heading">
               <div class="card-header">
-                <h2 id="meeting-audio-heading">2. Record Meeting Audio (AI Notes)</h2>
-                <span class="badge badge-accent">Gemini 3.8 Flash</span>
+                <h2 id="meeting-audio-heading">2. Record Meeting Audio (Local Whisper)</h2>
+                <span id="whisper-status-badge" class="badge badge-neutral">Local Whisper · Checking...</span>
               </div>
               <p class="card-desc">
-                Captures internal tab audio cleanly (speaker audio only, no mic). Generates Executive Summary, Key Decisions, Action Items, and Clean Transcript.
-              </p>
-              <p class="warn-hint">
-                <strong>Tip:</strong> For calls longer than 15 minutes, click Stop every ~14 min to save Part #1, Part #2 cleanly within Gemini's 20 MB upload cap.
+                Captures internal tab audio cleanly (speaker audio only, no mic) at 32 kbps Opus with no 15-minute cap. Transcribed 100% locally via Python Whisper and backed up automatically to Drive.
               </p>
               <div id="meeting-audio-status-box" class="recording-bar hidden">
                 <span class="rec-dot" aria-hidden="true"></span>
@@ -273,9 +272,10 @@
                   Start Meeting Audio
                 </button>
                 <button type="button" id="meeting-stop-audio-btn" class="btn btn-danger hidden">
-                  Stop &amp; Summarize Meeting
+                  Stop &amp; Save Meeting Audio
                 </button>
               </div>
+              <ul id="meeting-audio-queue-list" class="capture-queue-list hidden" aria-label="Meeting audio transcription queue"></ul>
             </section>
 
             <section class="card" aria-labelledby="meeting-screen-heading">
@@ -327,8 +327,9 @@
       <div class="card-header">
         <h2 id="notes-heading">Activity &amp; Sync Log</h2>
         <div class="header-mini-actions">
-          <button type="button" id="copy-notes-btn" class="btn btn-ghost btn-sm">Copy Notes</button>
-          <button type="button" id="download-notes-btn" class="btn btn-secondary btn-sm">Download .md</button>
+          <button type="button" id="export-eval-log-btn" class="btn btn-ghost btn-sm" title="Save full/error logs to Downloads/EVAL/">EVAL</button>
+          <button type="button" id="copy-notes-btn" class="btn btn-ghost btn-sm">Copy</button>
+          <button type="button" id="download-notes-btn" class="btn btn-secondary btn-sm">.md</button>
         </div>
       </div>
       <details id="latest-notes-details">
@@ -429,6 +430,24 @@
           <label for="capture-24h-fallback-toggle" class="checkbox-label">
             <input type="checkbox" id="capture-24h-fallback-toggle" class="brand-check" checked>
             <span>Auto-fallback to Drive OCR after 24h of retries</span>
+          </label>
+        </section>
+
+        <section class="drawer-section" aria-labelledby="whisper-settings-heading">
+          <h2 id="whisper-settings-heading">Local Whisper Server</h2>
+          <p class="drawer-hint">
+            100% free &amp; local Python Whisper transcription server (<code>local-whisper-server/start.sh</code>).
+          </p>
+          <div class="field-group">
+            <label for="local-whisper-url-input">Local Whisper Server URL</label>
+            <input type="url" id="local-whisper-url-input" placeholder="http://127.0.0.1:8765" autocomplete="off">
+          </div>
+          <div class="button-row">
+            <button type="button" id="save-whisper-url-btn" class="btn btn-secondary btn-sm">Save &amp; Test Server</button>
+          </div>
+          <label for="meeting-text-summary-toggle" class="checkbox-label">
+            <input type="checkbox" id="meeting-text-summary-toggle" class="brand-check">
+            <span>Optional: Generate Executive Summary from plain-text transcript only</span>
           </label>
         </section>
 

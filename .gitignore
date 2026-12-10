@@ -18,3 +18,12 @@ manifest.json
 # Dependencies & logs
 node_modules/
 *.log
+
+# Local Whisper Python server & audio artifacts
+local-whisper-server/.venv/
+local-whisper-server/__pycache__/
+local-whisper-server/models/
+local-whisper-server/tmp/
+*.webm
+*.opus
+*.m4a

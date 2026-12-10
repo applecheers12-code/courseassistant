@@ -42,10 +42,12 @@ const els = {
 
   meetingPlatformBadge: document.getElementById('meeting-platform-badge'),
   meetingTitleInput: document.getElementById('meeting-title-input'),
+  whisperStatusBadge: document.getElementById('whisper-status-badge'),
   meetingAudioStatusBox: document.getElementById('meeting-audio-status-box'),
   meetingAudioTimerText: document.getElementById('meeting-audio-timer-text'),
   meetingStartAudioBtn: document.getElementById('meeting-start-audio-btn'),
   meetingStopAudioBtn: document.getElementById('meeting-stop-audio-btn'),
+  meetingAudioQueueList: document.getElementById('meeting-audio-queue-list'),
 
   screenCaptureMode: document.getElementById('screen-capture-mode'),
   screenIncludeMicToggle: document.getElementById('screen-include-mic-toggle'),
@@ -79,6 +81,7 @@ const els = {
   captureToast: document.getElementById('capture-toast'),
   captureQueueBar: document.getElementById('capture-queue-bar'),
   captureQueuePill: document.getElementById('capture-queue-pill'),
+  runBatchOcrBtn: document.getElementById('run-batch-ocr-btn'),
   processCaptureQueueBtn: document.getElementById('process-capture-queue-btn'),
 
   captureQueueSection: document.getElementById('capture-queue-section'),
@@ -96,6 +99,7 @@ const els = {
 
   latestNotesDetails: document.getElementById('latest-notes-details'),
   notesPreviewCode: document.getElementById('notes-preview-code'),
+  exportEvalLogBtn: document.getElementById('export-eval-log-btn'),
   copyNotesBtn: document.getElementById('copy-notes-btn'),
   downloadNotesBtn: document.getElementById('download-notes-btn'),
   activityLogList: document.getElementById('activity-log-list'),
@@ -114,6 +118,9 @@ const els = {
   forceDriveOcrToggle: document.getElementById('force-drive-ocr-toggle'),
   captureQueueModeSelect: document.getElementById('capture-queue-mode-select'),
   capture24hFallbackToggle: document.getElementById('capture-24h-fallback-toggle'),
+  localWhisperUrlInput: document.getElementById('local-whisper-url-input'),
+  saveWhisperUrlBtn: document.getElementById('save-whisper-url-btn'),
+  meetingTextSummaryToggle: document.getElementById('meeting-text-summary-toggle'),
   oauthEmailDisplay: document.getElementById('oauth-email-display'),
   statusDrive: document.getElementById('status-drive'),
   statusDocs: document.getElementById('status-docs'),
@@ -619,11 +626,9 @@ function updateRecordingTimerDisplay() {
     return;
   }
   if (recActive) {
-    const elapsedSec = getElapsedSeconds(latestState.recordingSession.startedAt);
     const elapsed = formatDuration(latestState.recordingSession.startedAt);
     if (latestState.recordingSession.mode === 'meeting') {
-      const chunkHint = elapsedSec >= 840 ? ' (14m+ — Stop soon to chunk cleanly)' : '';
-      els.meetingAudioTimerText.textContent = `Recording Meeting Audio (No Mic) — ${elapsed}${chunkHint}`;
+      els.meetingAudioTimerText.textContent = `Recording Meeting Audio (No Mic) — ${elapsed}`;
     } else {
       els.recordingTimerText.textContent = `Recording Tab Audio (Unmuted) — ${elapsed}`;
     }
@@ -693,7 +698,121 @@ function formatRetryEta(nextRetryAtIso) {
   return `${mins}m`;
 }
 
+function renderMeetingAudioQueueUi(state) {
+  const listEl = els.meetingAudioQueueList;
+  if (!listEl) return;
+  const items = Array.isArray(state.meetingAudioQueue) ? state.meetingAudioQueue : [];
+  listEl.classList.toggle('hidden', items.length === 0);
+  listEl.replaceChildren();
+
+  for (const item of items) {
+    const li = document.createElement('li');
+    li.className = 'capture-queue-item';
+
+    const topRow = document.createElement('div');
+    topRow.className = 'capture-queue-top';
+
+    const metaDiv = document.createElement('div');
+    metaDiv.className = 'capture-queue-meta';
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'capture-queue-title';
+    titleSpan.textContent = item.meetingTitle || item.filename || 'Meeting Audio';
+
+    const sizeMb = item.blobBytes ? `${(item.blobBytes / (1024 * 1024)).toFixed(1)} MB` : '';
+    const subSpan = document.createElement('span');
+    subSpan.className = 'capture-queue-sub';
+    subSpan.textContent = [item.courseName || 'Course', sizeMb, item.lastError || ''].filter(Boolean).join(' · ');
+    metaDiv.append(titleSpan, subSpan);
+
+    const badgeSpan = document.createElement('span');
+    if (item.status === 'transcribing') {
+      const pct = Math.round((Number(item.progress) || 0) * 100);
+      badgeSpan.className = 'badge badge-accent';
+      badgeSpan.textContent = pct > 0 ? `Transcribing (${pct}%)` : 'Transcribing...';
+    } else if (item.status === 'error') {
+      badgeSpan.className = 'badge badge-danger';
+      badgeSpan.textContent = 'Error';
+    } else {
+      badgeSpan.className = 'badge badge-warning';
+      badgeSpan.textContent = item.driveFileId
+        ? 'Saved to Drive · Waiting for Local Whisper'
+        : 'Saved Locally · Waiting for Local Whisper';
+    }
+
+    topRow.append(metaDiv, badgeSpan);
+
+    const actionsDiv = document.createElement('div');
+    actionsDiv.className = 'capture-queue-actions';
+
+    if (item.status !== 'transcribing' && item.hasAudioBlob) {
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'btn btn-primary btn-sm';
+      retryBtn.textContent = 'Transcribe Now';
+      retryBtn.addEventListener('click', () => {
+        withProcessing(retryBtn, async () => {
+          const resp = await sendBg('TRANSCRIBE_MEETING_AUDIO_NOW', { audioId: item.id }, { timeoutMs: 35000 });
+          if (resp?.state) renderState(resp.state);
+          if (!resp?.ok && resp?.error) {
+            setInlineFeedback('Local Whisper', resp.error, resp.offline ? 'warning' : 'error');
+          }
+        });
+      });
+      actionsDiv.appendChild(retryBtn);
+    }
+
+    if (item.driveWebViewLink) {
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'btn btn-ghost btn-sm';
+      openBtn.textContent = 'Open Audio';
+      openBtn.addEventListener('click', () => {
+        window.open(item.driveWebViewLink, '_blank', 'noopener');
+      });
+      actionsDiv.appendChild(openBtn);
+    }
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'btn btn-ghost btn-sm';
+    delBtn.textContent = 'Delete';
+    delBtn.addEventListener('click', () => {
+      withProcessing(delBtn, async () => {
+        const resp = await sendBg('DELETE_MEETING_AUDIO_ITEM', { audioId: item.id });
+        if (resp?.state) renderState(resp.state);
+      });
+    });
+    actionsDiv.appendChild(delBtn);
+
+    li.append(topRow, actionsDiv);
+    listEl.appendChild(li);
+  }
+}
+
+async function refreshWhisperHealth(urlOverride = null) {
+  if (!els.whisperStatusBadge) return;
+  try {
+    const resp = await sendBg('CHECK_LOCAL_WHISPER_HEALTH', { url: urlOverride }, { timeoutMs: 4000 });
+    const h = resp?.health;
+    if (h?.online) {
+      els.whisperStatusBadge.textContent = 'Local Whisper · Online';
+      els.whisperStatusBadge.className = 'badge badge-success';
+      els.whisperStatusBadge.title = `${h.backend} (${h.model})`;
+    } else {
+      els.whisperStatusBadge.textContent = 'Local Whisper · Offline';
+      els.whisperStatusBadge.className = 'badge badge-neutral';
+      els.whisperStatusBadge.title = h?.error || 'Run local-whisper-server/start.sh';
+    }
+  } catch {
+    els.whisperStatusBadge.textContent = 'Local Whisper · Offline';
+    els.whisperStatusBadge.className = 'badge badge-neutral';
+  }
+}
+
 function getCaptureStatusDisplay(item) {
+  if (item.status === 'saved_to_drive') {
+    return { label: 'Saved to Drive · OCR Pending', badgeClass: 'badge badge-success' };
+  }
   if (item.status === 'processing') {
     return { label: 'Processing...', badgeClass: 'badge badge-accent' };
   }
@@ -714,7 +833,11 @@ function renderCaptureQueueUi(state) {
   const queueMode = state.settings?.captureQueueMode === 'auto-process' ? 'auto-process' : 'capture-only';
 
   const processingCount = activeItems.filter((it) => it.status === 'processing').length;
+  const savedToDriveCount = activeItems.filter((it) => it.status === 'saved_to_drive').length;
   const waitingCount = activeItems.filter((it) => it.status === 'queued').length;
+  const queuedLocalCount = activeItems.filter(
+    (it) => it.status !== 'saved_to_drive' && it.status !== 'processing' && it.hasImageBlob
+  ).length;
   const nextRetryMs = activeItems
     .filter((it) => it.status === 'queued' && it.nextRetryAt)
     .map((it) => Date.parse(it.nextRetryAt))
@@ -738,28 +861,45 @@ function renderCaptureQueueUi(state) {
       let pillText = `${activeItems.length} queued`;
       let pillClass = 'badge badge-neutral';
       if (processingCount > 0) {
-        pillText = waitingCount > 0 ? `Processing · ${waitingCount} waiting` : 'Processing 1 slide...';
+        const remainingCount = activeItems.length - processingCount;
+        pillText = remainingCount > 0 ? `Processing · ${remainingCount} waiting` : 'Processing 1 slide...';
+        pillClass = 'badge badge-accent';
+      } else if (savedToDriveCount > 0 && queuedLocalCount === 0) {
+        pillText = `${savedToDriveCount} saved to Drive · OCR pending`;
+        pillClass = 'badge badge-success';
+      } else if (savedToDriveCount > 0) {
+        pillText = `${savedToDriveCount} on Drive · ${queuedLocalCount} local`;
         pillClass = 'badge badge-accent';
       } else if (queueMode === 'auto-process' && nextRetryMs) {
         const eta = formatRetryEta(new Date(nextRetryMs).toISOString());
         pillText = `${waitingCount} queued · Next retry in ${eta}`;
         pillClass = 'badge badge-warning';
-      } else if (queueMode === 'capture-only') {
-        pillText = `${activeItems.length} queued · Process Later`;
+      } else {
+        pillText = `${activeItems.length} queued`;
       }
       els.captureQueuePill.textContent = pillText;
       els.captureQueuePill.className = pillClass;
-      if (els.processCaptureQueueBtn && !els.processCaptureQueueBtn.classList.contains('is-processing')) {
-        els.processCaptureQueueBtn.disabled = activeItems.every((it) => it.status === 'processing');
+
+      if (els.runBatchOcrBtn) {
+        els.runBatchOcrBtn.classList.toggle('hidden', savedToDriveCount === 0 && queuedLocalCount === 0);
+        if (!els.runBatchOcrBtn.classList.contains('is-processing')) {
+          els.runBatchOcrBtn.disabled = activeItems.every((it) => it.status === 'processing');
+        }
+      }
+      if (els.processCaptureQueueBtn) {
+        els.processCaptureQueueBtn.classList.toggle('hidden', queuedLocalCount === 0);
+        if (!els.processCaptureQueueBtn.classList.contains('is-processing')) {
+          els.processCaptureQueueBtn.disabled = queuedLocalCount === 0;
+        }
       }
     }
   }
 
-  // Card 3 queued slide list (top of Card 3)
+  // Card 3 queued slide list (top of Card 3 — cap to latest 3 items)
   if (els.captureQueueSection && els.captureQueueList) {
     els.captureQueueSection.classList.toggle('hidden', activeItems.length === 0);
     els.captureQueueList.replaceChildren();
-    for (const item of activeItems) {
+    for (const item of activeItems.slice(-3)) {
       const li = document.createElement('li');
       li.className = 'capture-queue-item';
 
@@ -779,9 +919,13 @@ function renderCaptureQueueUi(state) {
         item.status === 'queued' && item.nextRetryAt
           ? ` · Next retry in ${formatRetryEta(item.nextRetryAt)}`
           : '';
+      const fileHint =
+        item.status === 'saved_to_drive' && item.driveFilename
+          ? ` · ${item.driveFilename}`
+          : '';
       const subSpan = document.createElement('span');
       subSpan.className = 'capture-queue-sub';
-      subSpan.textContent = `${item.courseName || 'Course'} · ${timeStr}${etaText}`;
+      subSpan.textContent = `${item.courseName || 'Course'} · ${timeStr}${fileHint}${etaText}`;
       metaDiv.append(titleSpan, subSpan);
 
       const statusInfo = getCaptureStatusDisplay(item);
@@ -796,8 +940,8 @@ function renderCaptureQueueUi(state) {
 
       const ocrBtn = document.createElement('button');
       ocrBtn.type = 'button';
-      ocrBtn.className = 'btn btn-secondary btn-sm';
-      ocrBtn.textContent = 'Drive OCR Fallback';
+      ocrBtn.className = item.status === 'saved_to_drive' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm';
+      ocrBtn.textContent = 'Run Drive OCR';
       ocrBtn.disabled = item.status === 'processing';
       ocrBtn.addEventListener('click', () => {
         withProcessing(ocrBtn, async () => {
@@ -806,10 +950,43 @@ function renderCaptureQueueUi(state) {
           if (resp?.ok) {
             els.latestNotesDetails.open = true;
           } else if (resp?.error) {
-            setInlineFeedback('Drive OCR Fallback', resp.error, 'error');
+            setInlineFeedback('Run Drive OCR', resp.error, 'error');
           }
         });
       });
+      actionsDiv.appendChild(ocrBtn);
+
+      if (item.driveWebViewLink) {
+        const openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'btn btn-ghost btn-sm';
+        openBtn.textContent = 'Open PNG';
+        openBtn.addEventListener('click', () => {
+          window.open(item.driveWebViewLink, '_blank', 'noopener');
+        });
+        actionsDiv.appendChild(openBtn);
+      }
+
+      if (item.status !== 'saved_to_drive' && item.hasImageBlob) {
+        const geminiBtn = document.createElement('button');
+        geminiBtn.type = 'button';
+        geminiBtn.className = 'btn btn-ghost btn-sm';
+        geminiBtn.textContent = 'Gemini Notes';
+        geminiBtn.disabled = item.status === 'processing';
+        geminiBtn.addEventListener('click', async () => {
+          try {
+            const resp = await sendBg(
+              'PROCESS_CAPTURE_QUEUE',
+              { captureId: item.id },
+              { timeoutMs: 10000 }
+            );
+            if (resp?.state) renderState(resp.state);
+          } catch (err) {
+            setInlineFeedback('Gemini Notes', formatBridgeError(err), 'error');
+          }
+        });
+        actionsDiv.appendChild(geminiBtn);
+      }
 
       const deleteBtn = document.createElement('button');
       deleteBtn.type = 'button';
@@ -823,7 +1000,7 @@ function renderCaptureQueueUi(state) {
         });
       });
 
-      actionsDiv.append(ocrBtn, deleteBtn);
+      actionsDiv.appendChild(deleteBtn);
       li.append(topRow, actionsDiv);
       els.captureQueueList.appendChild(li);
     }
@@ -854,19 +1031,20 @@ function renderState(state) {
   }
 
   const activeCourse = courses.find((c) => c.id === activeId) || null;
-  els.routingBadge.textContent =
-    state.routingStatus === 'auto'
-      ? 'Auto-matched'
-      : state.routingStatus === 'manual'
-        ? 'Manual override'
-        : 'Default';
+  if (els.routingBadge) {
+    els.routingBadge.textContent =
+      state.routingStatus === 'auto'
+        ? 'Auto-matched'
+        : state.routingStatus === 'manual'
+          ? 'Manual override'
+          : 'Default';
+  }
 
-  // Manual NotebookLM URL fallback card when course has no OAuth notebookId
+  // Keep button label crisp as "Doc" with descriptive tooltip
+  els.openDocBtn.textContent = 'Doc';
   if (activeCourse?.docId) {
-    els.openDocBtn.textContent = 'Open Study Doc';
     els.openDocBtn.title = `Open "${activeCourse.name} - Study Notes" in Google Docs`;
   } else {
-    els.openDocBtn.textContent = 'Open Drive';
     els.openDocBtn.title = 'Open Google Drive (or sign in to auto-link Study Notes Doc)';
   }
 
@@ -1029,6 +1207,14 @@ function renderState(state) {
   }
 
   renderCaptureQueueUi(state);
+  renderMeetingAudioQueueUi(state);
+
+  if (els.localWhisperUrlInput && document.activeElement !== els.localWhisperUrlInput) {
+    els.localWhisperUrlInput.value = state.settings?.localWhisperUrl || 'http://127.0.0.1:8765';
+  }
+  if (els.meetingTextSummaryToggle) {
+    els.meetingTextSummaryToggle.checked = Boolean(state.settings?.meetingAudioTextSummary);
+  }
 
   if (document.activeElement !== els.geminiKeyInput) {
     els.geminiKeyInput.placeholder = state.settings?.hasGeminiApiKey
@@ -1049,7 +1235,7 @@ function renderState(state) {
   els.googleSigninBtn.classList.toggle('hidden', Boolean(profile.connected));
   els.googleSignoutBtn.classList.toggle('hidden', !profile.connected);
 
-  // Recent downloads
+  // Recent downloads (cap to latest 3 materials)
   const downloads = state.recentDownloads || [];
   els.downloadsList.replaceChildren();
   if (downloads.length === 0) {
@@ -1058,7 +1244,7 @@ function renderState(state) {
     emptyLi.textContent = 'No routed downloads yet for this session.';
     els.downloadsList.appendChild(emptyLi);
   } else {
-    for (const item of downloads.slice(0, 6)) {
+    for (const item of downloads.slice(0, 3)) {
       const li = document.createElement('li');
       li.className = 'download-item';
 
@@ -1096,7 +1282,7 @@ function renderState(state) {
         const uploadBtn = document.createElement('button');
         uploadBtn.type = 'button';
         uploadBtn.className = 'btn btn-secondary btn-sm';
-        uploadBtn.textContent = item.syncedToDrive ? 'Synced ✓' : 'Upload to Drive & NotebookLM';
+        uploadBtn.textContent = item.syncedToDrive ? 'Synced ✓' : 'Sync';
         uploadBtn.disabled = Boolean(item.syncedToDrive && item.syncedToNotebook);
         uploadBtn.addEventListener('click', () => {
           withProcessing(uploadBtn, async () => {
@@ -1145,7 +1331,7 @@ function renderState(state) {
     emptyLog.textContent = 'Ready. Create or select a course to start.';
     els.activityLogList.appendChild(emptyLog);
   } else {
-    for (const entry of logEntries.slice(0, 12)) {
+    for (const entry of logEntries.slice(0, 5)) {
       const li = document.createElement('li');
       li.className = `log-item log-${entry.level || 'info'}`;
       const timeSpan = document.createElement('span');
@@ -1387,6 +1573,21 @@ function wireEventListeners() {
     withProcessing(els.openNotebookBtn, () => sendBg('OPEN_NOTEBOOK_LM'));
   });
 
+  els.exportEvalLogBtn?.addEventListener('click', () => {
+    withProcessing(els.exportEvalLogBtn, async () => {
+      try {
+        const resp = await sendBg('EXPORT_EVAL_LOGS', {}, { timeoutMs: 10000 });
+        if (resp?.ok) {
+          setInlineFeedback('EVAL Logs', `Saved ${resp.count} log(s) to Downloads/${resp.relativePath}`, 'success');
+        } else {
+          setInlineFeedback('EVAL Logs', resp?.error || 'No logs to export.', 'warning');
+        }
+      } catch (err) {
+        setInlineFeedback('EVAL Logs', formatBridgeError(err), 'error');
+      }
+    });
+  });
+
   els.copyNotesBtn.addEventListener('click', () => {
     const notes = latestState?.activeNotesPreview || '';
     const origLabel = els.copyNotesBtn.textContent;
@@ -1460,7 +1661,7 @@ function wireEventListeners() {
       .then((resp) => {
         if (resp?.state) renderState(resp.state);
         if (resp?.ok) {
-          showCaptureToast('Screenshot saved to AI queue');
+          showCaptureToast('Screenshot captured — saving PNG to Drive...');
         } else if (resp?.error) {
           setInlineFeedback('Slide Capture', resp.error, 'error');
         }
@@ -1470,23 +1671,32 @@ function wireEventListeners() {
       });
   });
 
-  els.processCaptureQueueBtn?.addEventListener('click', () => {
-    withProcessing(els.processCaptureQueueBtn, async () => {
-      try {
-        const resp = await sendBg('PROCESS_CAPTURE_QUEUE');
-        if (resp?.state) renderState(resp.state);
-        if (resp?.ok) {
-          const succeeded = (resp.results || []).some((r) => r.ok);
-          if (succeeded) {
-            els.latestNotesDetails.open = true;
-          }
-        } else if (resp?.error) {
-          setInlineFeedback('Process Slide Queue', resp.error, 'error');
-        }
-      } catch (err) {
-        setInlineFeedback('Process Slide Queue', formatBridgeError(err), 'error');
+  els.runBatchOcrBtn?.addEventListener('click', async () => {
+    try {
+      const resp = await sendBg('RUN_BATCH_DRIVE_OCR', {}, { timeoutMs: 10000 });
+      if (resp?.state) renderState(resp.state);
+      if (resp?.ok) {
+        showCaptureToast('Running Drive OCR on saved slides...');
+      } else if (resp?.error) {
+        setInlineFeedback('Run Drive OCR', resp.error, 'error');
       }
-    });
+    } catch (err) {
+      setInlineFeedback('Run Drive OCR', formatBridgeError(err), 'error');
+    }
+  });
+
+  els.processCaptureQueueBtn?.addEventListener('click', async () => {
+    try {
+      const resp = await sendBg('PROCESS_CAPTURE_QUEUE', {}, { timeoutMs: 10000 });
+      if (resp?.state) renderState(resp.state);
+      if (resp?.ok) {
+        showCaptureToast('Processing queued slides with Gemini...');
+      } else if (resp?.error) {
+        setInlineFeedback('Process with Gemini', resp.error, 'error');
+      }
+    } catch (err) {
+      setInlineFeedback('Process with Gemini', formatBridgeError(err), 'error');
+    }
   });
 
   els.autoFolderToggle.addEventListener('change', async () => {
@@ -1589,6 +1799,22 @@ function wireEventListeners() {
     if (resp?.state) renderState(resp.state);
   });
 
+  els.saveWhisperUrlBtn?.addEventListener('click', () => {
+    withProcessing(els.saveWhisperUrlBtn, async () => {
+      const urlVal = els.localWhisperUrlInput?.value?.trim() || 'http://127.0.0.1:8765';
+      const resp = await sendBg('SAVE_SETTINGS', { localWhisperUrl: urlVal });
+      if (resp?.state) renderState(resp.state);
+      await refreshWhisperHealth(urlVal);
+    });
+  });
+
+  els.meetingTextSummaryToggle?.addEventListener('change', async () => {
+    const resp = await sendBg('SAVE_SETTINGS', {
+      meetingAudioTextSummary: els.meetingTextSummaryToggle.checked
+    });
+    if (resp?.state) renderState(resp.state);
+  });
+
   els.googleSigninBtn.addEventListener('click', () => {
     withProcessing(els.googleSigninBtn, async () => {
       const resp = await sendBg('SIGN_IN_GOOGLE');
@@ -1632,8 +1858,12 @@ function wireEventListeners() {
         const resp = await sendBg('STOP_TAB_AUDIO');
         if (resp?.state) renderState(resp.state);
         if (resp?.ok) {
-          els.latestNotesDetails.open = true;
-          setInlineFeedback('Meeting Audio', 'Meeting summary saved to Study Notes.', 'success');
+          setInlineFeedback(
+            'Meeting Audio',
+            'Saved meeting audio and queued for Local Whisper transcription.',
+            'success'
+          );
+          refreshWhisperHealth().catch(() => {});
         } else {
           setInlineFeedback('Meeting Audio', resp?.error || 'Failed stopping meeting audio.', 'error');
         }
@@ -2050,6 +2280,8 @@ window.addEventListener('pagehide', () => {
   onDeviceTranslatorPromise = null;
 });
 
-refreshState().catch((err) => {
-  console.error('Failed initializing Side Panel UI:', err);
-});
+refreshState()
+  .then(() => refreshWhisperHealth())
+  .catch((err) => {
+    console.error('Failed initializing Side Panel UI:', err);
+  });

@@ -150,14 +150,21 @@ body.popup-surface {
   font-weight: 600;
 }
 
+#new-course-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .course-actions {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
 }
 
 .course-actions .btn {
-  flex: 1 1 auto;
+  flex: 1 1 0;
+  min-width: 0;
+  white-space: nowrap;
 }
 
 /* Main Content */
@@ -1229,6 +1236,7 @@ dialog::backdrop {
 
 .capture-queue-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -1236,6 +1244,12 @@ dialog::backdrop {
   border-radius: 7px;
   background-color: var(--bg-subtle);
   border: 1px solid var(--border-color);
+}
+
+.capture-queue-bar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .capture-queue-section {

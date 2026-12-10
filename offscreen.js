@@ -97,7 +97,10 @@ async function startCapture(streamId) {
     : 'audio/webm';
   recordedMimeType = preferredMime;
 
-  mediaRecorder = new MediaRecorder(mediaStream, { mimeType: preferredMime });
+  mediaRecorder = new MediaRecorder(mediaStream, {
+    mimeType: preferredMime,
+    audioBitsPerSecond: 32000
+  });
   mediaRecorder.ondataavailable = (event) => {
     if (event.data && event.data.size > 0) {
       recordedChunks.push(event.data);
