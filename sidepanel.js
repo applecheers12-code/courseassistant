@@ -92,6 +92,8 @@ const els = {
   materialsDropzone: document.getElementById('materials-dropzone'),
   materialsFileInput: document.getElementById('materials-file-input'),
   chooseMaterialFileBtn: document.getElementById('choose-material-file-btn'),
+  dropTextInput: document.getElementById('drop-text-input'),
+  saveDropTextBtn: document.getElementById('save-drop-text-btn'),
 
   manualNotebookCard: document.getElementById('manual-notebook-card'),
   manualNotebookUrlInput: document.getElementById('manual-notebook-url-input'),
@@ -429,8 +431,10 @@ function renderLiveTranslateUi(state) {
 
   els.meetingStartTranslateBtn.classList.toggle('hidden', isRunning);
   els.meetingStopTranslateBtn.classList.toggle('hidden', !isRunning);
-  els.translateAudioFallbackToggle.checked = session.audioFallbackEnabled !== false;
-  els.translateAudioFallbackToggle.disabled = isRunning || isStopping;
+  if (els.translateAudioFallbackToggle) {
+    els.translateAudioFallbackToggle.checked = session.audioFallbackEnabled !== false;
+    els.translateAudioFallbackToggle.disabled = isRunning || isStopping;
+  }
   const hasOverlaySession = Boolean(isRunning || (buffer.length > 0 && session.overlayTabId));
   const overlayDesired = hasOverlaySession
     ? Boolean(session.overlayVisible)
@@ -442,14 +446,14 @@ function renderLiveTranslateUi(state) {
   els.translateFeed.classList.toggle('hidden', collapseSidePanelFeed);
   els.translateOverlayActiveBanner?.classList.toggle('hidden', !collapseSidePanelFeed);
 
-  if (session.exportMode && els.translateExportMode.value !== session.exportMode) {
+  if (els.translateExportMode && session.exportMode && els.translateExportMode.value !== session.exportMode) {
     els.translateExportMode.value = session.exportMode;
   }
 
   syncStatefulButtonsDisabled(state);
 
   // Render committed lines safely with lang="zh-Hant" on every translated output element
-  const mode = els.translateExportMode.value || 'bilingual';
+  const mode = els.translateExportMode?.value || 'bilingual';
   els.translateCommittedList.replaceChildren();
   if (buffer.length === 0) {
     const emptyP = document.createElement('p');
@@ -1146,14 +1150,16 @@ function renderState(state) {
     recordingTimerInterval = null;
   }
 
-  // Meeting platform badge
-  const detectedPlatform = state.activeTab?.meetingPlatform || null;
-  if (detectedPlatform) {
-    els.meetingPlatformBadge.textContent = `${detectedPlatform.label} Detected`;
-    els.meetingPlatformBadge.className = 'badge badge-success';
-  } else {
-    els.meetingPlatformBadge.textContent = 'Zoom / Meet / GoTo Ready';
-    els.meetingPlatformBadge.className = 'badge badge-neutral';
+  // Meeting platform badge (optional if removed from UI)
+  if (els.meetingPlatformBadge) {
+    const detectedPlatform = state.activeTab?.meetingPlatform || null;
+    if (detectedPlatform) {
+      els.meetingPlatformBadge.textContent = `${detectedPlatform.label} Detected`;
+      els.meetingPlatformBadge.className = 'badge badge-success';
+    } else {
+      els.meetingPlatformBadge.textContent = 'Zoom / Meet / GoTo Ready';
+      els.meetingPlatformBadge.className = 'badge badge-neutral';
+    }
   }
 
   if (document.activeElement !== els.meetingTitleInput && state.activeTab?.title) {
@@ -1749,7 +1755,30 @@ function wireEventListeners() {
     els.materialsDropzone.classList.remove('drag-over');
     if (e.dataTransfer?.files?.length) {
       await handleMaterialFileList(e.dataTransfer.files);
+      return;
     }
+    const droppedText = e.dataTransfer?.getData('text/plain');
+    if (droppedText && els.dropTextInput) {
+      els.dropTextInput.value = els.dropTextInput.value
+        ? `${els.dropTextInput.value}\n${droppedText}`
+        : droppedText;
+      els.dropTextInput.focus();
+    }
+  });
+
+  els.saveDropTextBtn?.addEventListener('click', () => {
+    const text = els.dropTextInput?.value?.trim() || '';
+    if (!text) {
+      els.dropTextInput?.focus();
+      return;
+    }
+    withProcessing(els.saveDropTextBtn, async () => {
+      const resp = await sendBg('SAVE_DROPPED_TEXT', { text });
+      if (resp?.ok && els.dropTextInput) {
+        els.dropTextInput.value = '';
+      }
+      if (resp?.state) renderState(resp.state);
+    });
   });
 
   els.materialsFileInput.addEventListener('change', async () => {
@@ -1991,8 +2020,8 @@ function wireEventListeners() {
               meetingTitle: els.meetingTitleInput.value.trim(),
               platform: latestState?.activeTab?.meetingPlatform || null,
               engine,
-              exportMode: els.translateExportMode.value || 'bilingual',
-              audioFallbackEnabled: Boolean(els.translateAudioFallbackToggle.checked),
+              exportMode: els.translateExportMode?.value || 'bilingual',
+              audioFallbackEnabled: els.translateAudioFallbackToggle ? Boolean(els.translateAudioFallbackToggle.checked) : true,
               showOverlay: els.translateOverlayToggle ? Boolean(els.translateOverlayToggle.checked) : true,
               clearPrevious: true
             },
@@ -2050,11 +2079,11 @@ function wireEventListeners() {
     });
   });
 
-  els.translateExportMode.addEventListener('change', async () => {
+  els.translateExportMode?.addEventListener('change', async () => {
     const resp = await sendBg(
       'SET_LIVE_TRANSLATE_MODE',
       {
-        exportMode: els.translateExportMode.value || 'bilingual'
+        exportMode: els.translateExportMode?.value || 'bilingual'
       },
       { timeoutMs: 10000 }
     );
@@ -2090,11 +2119,11 @@ function wireEventListeners() {
     if (resp?.state) renderState(resp.state);
   });
 
-  els.translateAudioFallbackToggle.addEventListener('change', async () => {
+  els.translateAudioFallbackToggle?.addEventListener('change', async () => {
     const resp = await sendBg(
       'SET_LIVE_TRANSLATE_AUDIO_FALLBACK',
       {
-        audioFallbackEnabled: els.translateAudioFallbackToggle.checked
+        audioFallbackEnabled: Boolean(els.translateAudioFallbackToggle?.checked)
       },
       { timeoutMs: 10000 }
     ).catch(() => null);
@@ -2114,7 +2143,7 @@ function wireEventListeners() {
         const resp = await sendBg(
           'EXPORT_LIVE_TRANSLATE_TXT',
           {
-            exportMode: els.translateExportMode.value || 'bilingual'
+            exportMode: els.translateExportMode?.value || 'bilingual'
           },
           { timeoutMs: 20000 }
         );

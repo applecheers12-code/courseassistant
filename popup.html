@@ -71,9 +71,6 @@
         <h2 id="transcript-heading">1. Video Transcript</h2>
         <kbd class="shortcut-pill">Alt+Shift+T</kbd>
       </div>
-      <p class="card-desc">
-        Tier 1 extracts YouTube/HTML5 captions or live on-screen DOM captions (Zoom, Meet, Teams). If unavailable, captures internal tab audio without muting playback.
-      </p>
       <div id="recording-status-box" class="recording-bar hidden">
         <span class="rec-dot" aria-hidden="true"></span>
         <span id="recording-timer-text">Recording Tab Audio (Unmuted) — 00:00</span>
@@ -96,9 +93,6 @@
         <h2 id="screen-heading">2. Visual Slide &amp; Diagram Capture</h2>
         <kbd class="shortcut-pill">Alt+Shift+S</kbd>
       </div>
-      <p class="card-desc">
-        Captures and saves raw <code>.png</code> slides directly to Google Drive first (0 Gemini tokens), with optional on-demand Drive OCR or manual Gemini notes later.
-      </p>
       <div class="button-row">
         <button type="button" id="capture-screen-btn" class="btn btn-primary">
           Capture Screen
@@ -148,6 +142,21 @@
           Choose File to Upload
         </button>
       </div>
+
+      <div class="drop-text-box">
+        <label for="drop-text-input" class="field-label">Drop Text</label>
+        <textarea
+          id="drop-text-input"
+          class="text-input drop-text-area"
+          rows="3"
+          placeholder="Paste or drop text copied from website / screen..."
+        ></textarea>
+        <div class="button-row">
+          <button type="button" id="save-drop-text-btn" class="btn btn-secondary btn-sm">
+            Save Text to Study Doc
+          </button>
+        </div>
+      </div>
     </section>
 
     <section id="manual-notebook-card" class="card hidden" aria-labelledby="manual-nb-heading">
@@ -172,10 +181,9 @@
             <section class="card" aria-labelledby="meeting-setup-heading">
               <div class="card-header">
                 <h2 id="meeting-setup-heading">Web Meeting &amp; Video Target</h2>
-                <span id="meeting-platform-badge" class="badge badge-neutral">YouTube / Zoom / Meet / GoTo</span>
               </div>
               <div class="meeting-meta-row">
-                <label for="meeting-title-input" class="field-label">Title (Google Doc Heading 1 / Export)</label>
+                <label for="meeting-title-input" class="field-label">Title (Google Doc Heading)</label>
                 <input
                   type="text"
                   id="meeting-title-input"
@@ -183,9 +191,6 @@
                   placeholder="e.g., Weekly Architecture Sync"
                 >
               </div>
-              <p class="card-desc">
-                Auto-detects <strong>YouTube</strong>, <strong>Zoom Web</strong>, <strong>Google Meet</strong>, and <strong>GoToMeeting</strong> tabs and files under the selected course Study Doc.
-              </p>
             </section>
 
             <section class="card" aria-labelledby="meeting-translate-heading">
@@ -221,22 +226,9 @@
                 <div id="translate-interim-box" class="translate-interim hidden"></div>
               </div>
 
-              <div class="meeting-meta-row">
-                <label for="translate-export-mode" class="field-label">.txt Export Format</label>
-                <select id="translate-export-mode" class="text-input">
-                  <option value="bilingual" selected>Bilingual (EN + 繁體中文)</option>
-                  <option value="zh-only">Traditional Chinese Only (繁體中文)</option>
-                </select>
-              </div>
-
               <label for="translate-overlay-toggle" class="checkbox-label">
                 <input type="checkbox" id="translate-overlay-toggle" class="brand-check" checked>
                 <span>Show on-screen popup under video / meeting</span>
-              </label>
-
-              <label for="translate-audio-fallback-toggle" class="checkbox-label">
-                <input type="checkbox" id="translate-audio-fallback-toggle" class="brand-check" checked>
-                <span>Auto-fallback to 18s audio chunks (API) if captions are unavailable</span>
               </label>
 
               <div class="button-row">
@@ -257,12 +249,9 @@
 
             <section class="card" aria-labelledby="meeting-audio-heading">
               <div class="card-header">
-                <h2 id="meeting-audio-heading">2. Record Meeting Audio (Local Whisper)</h2>
+                <h2 id="meeting-audio-heading">2. Record Audio</h2>
                 <span id="whisper-status-badge" class="badge badge-neutral">Local Whisper · Checking...</span>
               </div>
-              <p class="card-desc">
-                Captures internal tab audio cleanly (speaker audio only, no mic) at 32 kbps Opus with no 15-minute cap. Transcribed 100% locally via Python Whisper and backed up automatically to Drive.
-              </p>
               <div id="meeting-audio-status-box" class="recording-bar hidden">
                 <span class="rec-dot" aria-hidden="true"></span>
                 <span id="meeting-audio-timer-text">Recording Meeting Audio (No Mic) — 00:00</span>
@@ -282,9 +271,6 @@
               <div class="card-header">
                 <h2 id="meeting-screen-heading">3. Local Screen Recording</h2>
               </div>
-              <p class="card-desc">
-                Uses your machine's hardware recorder in the background (safe to close Side Panel). Saves directly to <code>Downloads/Courses/&lt;Course&gt;/</code> — works for Zoom Desktop App, Meet, GoTo, or any window.
-              </p>
               <div class="meeting-meta-row">
                 <label for="screen-capture-mode" class="field-label">Capture Format</label>
                 <select id="screen-capture-mode" class="text-input">
@@ -295,16 +281,13 @@
               <div class="checkbox-stack">
                 <label for="screen-include-mic-toggle" class="checkbox-label">
                   <input type="checkbox" id="screen-include-mic-toggle" class="brand-check">
-                  <span>Include my microphone (for meetings where you speak)</span>
+                  <span>Include my microphone</span>
                 </label>
                 <label for="screen-ai-summary-toggle" class="checkbox-label">
                   <input type="checkbox" id="screen-ai-summary-toggle" class="brand-check">
                   <span>Also generate AI Summary (audio-only)</span>
                 </label>
               </div>
-              <p class="macos-hint">
-                <strong>macOS tip:</strong> Tick <em>Share audio</em> in the picker, and allow Chrome under <em>System Settings → Privacy &amp; Security → System Audio Recording</em>.
-              </p>
               <div id="screen-rec-status-box" class="recording-bar hidden">
                 <span class="rec-dot" aria-hidden="true"></span>
                 <span id="screen-rec-timer-text">Recording Screen Locally — 00:00</span>

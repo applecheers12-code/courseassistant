@@ -549,6 +549,33 @@ async function cleanupScreenCaptureStreams() {
   screenRec.active = false;
 }
 
+async function acquireTabCaptureScreenStream(streamId, captureMode) {
+  const audioConstraint = {
+    mandatory: {
+      chromeMediaSource: 'tab',
+      chromeMediaSourceId: streamId
+    }
+  };
+  const videoConstraint =
+    captureMode === 'audio-only'
+      ? false
+      : {
+          mandatory: {
+            chromeMediaSource: 'tab',
+            chromeMediaSourceId: streamId,
+            maxWidth: 1280,
+            maxHeight: 720,
+            maxFrameRate: 24
+          }
+        };
+
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: audioConstraint,
+    video: videoConstraint
+  });
+  return { stream, systemAudioFallback: false };
+}
+
 async function acquireDesktopDisplayStream(streamId, canRequestAudioTrack) {
   const videoMandatory = {
     chromeMediaSource: 'desktop',
@@ -628,6 +655,7 @@ async function acquireDesktopDisplayStream(streamId, canRequestAudioTrack) {
 
 async function startScreenRecording({
   streamId = null,
+  captureSource = 'desktop',
   canRequestAudioTrack = true,
   captureMode = 'video-audio',
   includeMic = false,
@@ -648,10 +676,10 @@ async function startScreenRecording({
   }
 
   const resolvedMode = captureMode === 'audio-only' ? 'audio-only' : 'video-audio';
-  const { stream: displayStream, systemAudioFallback } = await acquireDesktopDisplayStream(
-    streamId,
-    canRequestAudioTrack
-  );
+  const { stream: displayStream, systemAudioFallback } =
+    captureSource === 'tab' && streamId
+      ? await acquireTabCaptureScreenStream(streamId, resolvedMode)
+      : await acquireDesktopDisplayStream(streamId, canRequestAudioTrack);
 
   screenRec.displayStream = displayStream;
   screenRec.captureMode = resolvedMode;
@@ -700,6 +728,10 @@ async function startScreenRecording({
         new MediaStream(displayAudioTracks)
       );
       sysSrc.connect(screenRec.mixDestination);
+      // Keep tab audio audible to speakers when capturing via chrome.tabCapture
+      if (captureSource === 'tab') {
+        sysSrc.connect(screenRec.audioContext.destination);
+      }
     }
     if (micAudioTracks.length > 0) {
       const micSrc = screenRec.audioContext.createMediaStreamSource(

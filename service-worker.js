@@ -1977,7 +1977,7 @@ async function handleStartScreenRecording({
     return { ok: false, error: 'Select or create a course before starting screen recording.' };
   }
 
-  // Acquire a valid targetTab for MV3 chrome.desktopCapture.chooseDesktopMedia
+  // Auto-record the active tab directly via tabCapture (no picker dialog)
   let targetTab = targetTabId
     ? (await chrome.tabs.get(targetTabId).catch(() => null)) || (await getCurrentActiveTab())
     : await getCurrentActiveTab();
@@ -1985,10 +1985,15 @@ async function handleStartScreenRecording({
     const tabs = await chrome.tabs.query({ lastFocusedWindow: true }).catch(() => []);
     targetTab = tabs.find((t) => t.id && /^https?:/i.test(t.url || '')) || tabs[0] || null;
   }
+  if (!targetTab?.id) {
+    return { ok: false, error: 'No active browser tab available to record.' };
+  }
 
   const resolvedMode = captureMode === 'audio-only' ? 'audio-only' : 'video-audio';
   const detectedPlatform = platform || detectMeetingPlatform(targetTab?.url || '');
   const cleanTitle = String(meetingTitle || '').trim() || null;
+
+  await pauseLiveTranslateAudioForRecording();
 
   await setScreenRecordingSession({
     state: 'picking',
@@ -2006,53 +2011,19 @@ async function handleStartScreenRecording({
   notifyUiStateChanged();
 
   try {
-    // Open offscreen document BEFORE showing the picker so streamId is consumed immediately
     await ensureOffscreenDocument();
 
-    const pickerResult = await new Promise((resolve, reject) => {
-      if (!chrome.desktopCapture?.chooseDesktopMedia) {
-        reject(new Error('chrome.desktopCapture permission is unavailable. Reload the extension in chrome://extensions.'));
-        return;
-      }
-
-      const sources = ['screen', 'window', 'tab', 'audio'];
-      const onChosen = (streamId, options) => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
-          return;
-        }
-        resolve({
-          streamId: streamId || '',
-          canRequestAudioTrack: Boolean(options?.canRequestAudioTrack)
-        });
-      };
-
-      if (targetTab?.id) {
-        chrome.desktopCapture.chooseDesktopMedia(sources, targetTab, onChosen);
-      } else {
-        chrome.desktopCapture.chooseDesktopMedia(sources, onChosen);
-      }
-    });
-
-    if (!pickerResult.streamId) {
-      await setScreenRecordingSession({
-        state: 'idle',
-        courseId: null,
-        startedAt: null,
-        meetingTitle: null,
-        platform: null
-      });
-      await closeOffscreenIfOpen().catch(() => {});
-      await refreshExtensionBadge();
-      notifyUiStateChanged();
-      return { ok: false, cancelled: true, error: 'Screen recording picker cancelled.' };
+    const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: targetTab.id });
+    if (!streamId) {
+      throw new Error('tabCapture did not return a media stream ID for the active tab.');
     }
 
     const startResp = await chrome.runtime.sendMessage({
       target: 'offscreen',
       type: 'OFFSCREEN_START_SCREEN_RECORD',
-      streamId: pickerResult.streamId,
-      canRequestAudioTrack: pickerResult.canRequestAudioTrack,
+      streamId,
+      captureSource: 'tab',
+      canRequestAudioTrack: true,
       captureMode: resolvedMode,
       includeMic: Boolean(includeMic),
       generateAiSummary: Boolean(generateAiSummary)
@@ -5018,6 +4989,36 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             downloadId: message.downloadId ?? null
           });
           sendResponse({ ...res, state: await buildUiStateSnapshot() });
+          break;
+        }
+        case 'SAVE_DROPPED_TEXT': {
+          const course = await resolveActiveCourse();
+          if (!course) {
+            sendResponse({ ok: false, error: 'Select or create a course first.' });
+            break;
+          }
+          const text = String(message.text || '').trim();
+          if (!text) {
+            sendResponse({ ok: false, error: 'Paste or drop some text first.' });
+            break;
+          }
+          const tab = await getCurrentActiveTab().catch(() => null);
+          const pageTitle = tab?.title || 'Dropped Text';
+          const pageUrl = tab?.url || '';
+          const { lectureKey, lectureTitle } = deriveLectureContext(pageUrl, pageTitle, course.name);
+          const syncResult = await appendAndSyncCourseMarkdown(
+            course,
+            'Pasted / Dropped Text',
+            text,
+            { lectureKey, lectureTitle, pageUrl }
+          );
+          await appendActivityLog(
+            'success',
+            `Saved dropped text (${text.length} chars)${syncResult.docSynced ? ' -> Google Doc' : ''}${syncResult.notebookSynced ? ' & Consolidated NotebookLM' : ''}.`,
+            course.name
+          );
+          notifyUiStateChanged();
+          sendResponse({ ok: true, syncResult, state: await buildUiStateSnapshot() });
           break;
         }
         case 'DISMISS_BANNER': {
